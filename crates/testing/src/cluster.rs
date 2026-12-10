@@ -9,7 +9,9 @@ use redis::{
 };
 use testcontainers::{ContainerAsync, GenericImage, ImageExt, runners::AsyncRunner};
 
-use crate::server::{Server, beside, image, query, start_server, wait_for, wait_for_ping};
+use crate::server::{
+    Server, beside, cluster_bus_flags, image, query, start_server, wait_for, wait_for_ping,
+};
 
 /// A cluster of three primaries, without replicas, one container each. Tests reach the servers at
 /// their containers' own addresses, which works where Docker runs on the same Linux host, as on CI.
@@ -37,6 +39,9 @@ impl RedisCluster {
             .iter()
             .map(|arg| arg.to_string()),
         );
+        if server == Server::Redis {
+            args.extend(cluster_bus_flags().await.iter().map(|arg| arg.to_string()));
+        }
 
         let mut containers = Vec::new();
         let mut addresses = Vec::new();
@@ -66,8 +71,10 @@ impl RedisCluster {
             eprintln!("skipped: only Redis and Valkey report nodes without an endpoint");
             return None;
         }
+        let bus = cluster_bus_flags().await;
         let args = |port| {
             let mut args = Server::Redis.serve(port);
+            args.extend(bus.iter().map(|arg| arg.to_string()));
             args.extend(
                 [
                     "--cluster-enabled",

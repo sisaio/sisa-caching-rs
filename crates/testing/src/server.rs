@@ -8,7 +8,9 @@ use std::{
 
 use redis::Client;
 use testcontainers::{
-    ContainerAsync, ContainerRequest, GenericImage, ImageExt, runners::AsyncRunner,
+    ContainerAsync, ContainerRequest, GenericImage, ImageExt,
+    core::{WaitFor, wait::ExitWaitStrategy},
+    runners::AsyncRunner,
 };
 
 fn image_name() -> String {
@@ -57,6 +59,51 @@ impl Server {
 
         args.iter().map(|arg| arg.to_string()).collect()
     }
+}
+
+/// The flags a Redis or Valkey cluster node needs besides `--cluster-enabled yes`. Redis 8.12 and
+/// later refuse to start one whose cluster bus has no TLS unless told the bus is trusted, which a
+/// test's own Docker network is; older Redis and Valkey don't know that setting and refuse it. So
+/// the image's version is asked once per test process.
+pub(crate) async fn cluster_bus_flags() -> &'static [&'static str] {
+    static GUARDED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+
+    let guarded = *GUARDED
+        .get_or_init(async || {
+            let version = image()
+                .with_wait_for(WaitFor::exit(ExitWaitStrategy::new()))
+                .with_cmd(["--version"])
+                .start()
+                .await
+                .expect("Docker must be running to start Redis for the tests");
+            let output = version.stdout_to_vec().await.unwrap();
+
+            guards_cluster_bus(&String::from_utf8_lossy(&output))
+        })
+        .await;
+
+    if guarded {
+        &["--cluster-bus-port-protected-mode", "no"]
+    } else {
+        &[]
+    }
+}
+
+/// Whether `redis-server --version` names Redis 8.12 or later: `Redis server v=8.12.2 sha=...`,
+/// after whatever the image's entrypoint prints first.
+fn guards_cluster_bus(version: &str) -> bool {
+    let Some(rest) = version
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Redis server v="))
+    else {
+        return false;
+    };
+    let mut parts = rest
+        .split(['.', ' '])
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+
+    (major, minor) >= (8, 12)
 }
 
 pub(crate) fn image() -> GenericImage {
@@ -122,4 +169,20 @@ pub(crate) async fn start_server(
 
     wait_for_ping(&Client::open(format!("redis://{ip}:{port}")).unwrap()).await;
     (container, ip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::guards_cluster_bus;
+
+    #[test]
+    fn only_redis_8_12_and_later_guard_the_cluster_bus() {
+        assert!(guards_cluster_bus(
+            "Redis server v=8.12.2 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=1\n"
+        ));
+        assert!(guards_cluster_bus("Redis server v=9.0.0 sha=0"));
+        assert!(!guards_cluster_bus("Redis server v=8.2.1 sha=0"));
+        assert!(!guards_cluster_bus("Redis server v=7.4.5 sha=0"));
+        assert!(!guards_cluster_bus("Valkey server v=8.1.4 sha=0"));
+    }
 }
