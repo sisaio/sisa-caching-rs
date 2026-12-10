@@ -504,7 +504,8 @@ impl RedisHybridCacheStore {
     /// with the `tls-rustls` or `tls-native-tls` feature): the local layer, the Redis store and
     /// the backplane, each with its part of `settings`, and starts the backplane worker with
     /// `settings.worker`. `info` is a URL or a `redis::ConnectionInfo`. Its connections use
-    /// `connection_config`: while Redis is down a call fails at once. For other timeouts, a client
+    /// `connection_config` and open on first use, so it starts while Redis is down: until Redis is
+    /// up, a call fails at once and the worker keeps trying to subscribe. For other timeouts, a client
     /// built by hand, a cluster or Sentinel, build the parts and use `new`.
     pub async fn connect(
         name: &str,

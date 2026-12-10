@@ -188,9 +188,10 @@ impl RedisBackplane {
         }
     }
 
-    /// Opens the publish connection to one server or any node of a cluster, built with
-    /// [`connection_config`]. `info` is a URL, such as `redis://127.0.0.1:6379`, or a
-    /// `redis::ConnectionInfo`. Each subscription opens its own connection later.
+    /// Builds the publish connection to one server or any node of a cluster, with
+    /// [`connection_config`], and opens it on the first publish, so this succeeds while the server
+    /// is down. `info` is a URL, such as `redis://127.0.0.1:6379`, or a `redis::ConnectionInfo`.
+    /// Each subscription opens its own connection later.
     pub async fn connect(info: impl IntoConnectionInfo) -> Result<Self> {
         Self::from_client(Client::open(info)?).await
     }
@@ -198,7 +199,8 @@ impl RedisBackplane {
     /// Like [`connect`](Self::connect), on a client built by hand, such as one from
     /// `redis::Client::build_with_tls` that trusts a private CA or shows a client certificate.
     pub async fn from_client(client: Client) -> Result<Self> {
-        let conn = ConnectionManager::new_with_config(client.clone(), connection_config()).await?;
+        // Connected on the first publish, so a process starts while the server is down.
+        let conn = ConnectionManager::new_lazy_with_config(client.clone(), connection_config())?;
 
         Ok(Self::on(Server::Standalone { client, conn }))
     }
