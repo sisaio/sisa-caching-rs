@@ -278,6 +278,17 @@ impl<C: Clock> State<C> {
         });
     }
 
+    /// Counts a change to the keys `invalidation` covers in the `get_or_set` locker, so a load of
+    /// one of them that runs now stores nothing. Not for this node's own writes: `set` counts
+    /// those, and a `get_or_set` write must not stop itself.
+    pub(crate) fn count_change(&self, invalidation: &Invalidation) {
+        match invalidation {
+            Invalidation::Key(key) => self.locker.changed(key),
+            Invalidation::Prefix(_) | Invalidation::Clear => self.locker.changed_all(),
+            Invalidation::Heartbeat | Invalidation::Stopping => {}
+        }
+    }
+
     /// Bumps the generations `invalidation` covers, once no promotion is copying.
     async fn bump(&self, invalidation: &Invalidation) {
         let _turn = self.turns.write().await;
@@ -301,6 +312,8 @@ impl<C: Clock> State<C> {
     /// only if the subscription is connected.
     #[tracing::instrument(name = "hybrid resync", skip_all, fields(store = %self.local_store.name(), connected = connected))]
     pub(crate) async fn resync(&self, connected: bool) {
+        // Invalidations may have been lost: a load running now may be from before one of them.
+        self.locker.changed_all();
         self.local_reads_enabled.store(false, Ordering::SeqCst);
         self.invalidate(&Invalidation::Clear).await;
         self.local_reads_enabled.store(connected, Ordering::SeqCst);

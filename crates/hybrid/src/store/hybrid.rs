@@ -473,6 +473,8 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
     async fn remove(&self, key: &str) -> Result<bool> {
         let key = key.to_owned();
 
+        self.state.locker.changed(&key);
+
         self.mutate(Invalidation::Key(key.clone()), async move |distributed| {
             distributed.remove(&key).await
         })
@@ -483,6 +485,7 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
     async fn remove_prefix(&self, prefix: &str) -> Result<usize> {
         let prefix = KeyPrefix::new(prefix)?;
 
+        self.state.locker.changed_all();
         self.mutate(
             Invalidation::Prefix(prefix.clone()),
             async move |distributed| distributed.remove_prefix(prefix.as_str()).await,
@@ -492,6 +495,7 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
 
     #[tracing::instrument(name = "hybrid clear", skip_all, fields(store = %self.name()), err(level = "debug"))]
     async fn clear(&self) -> Result<()> {
+        self.state.locker.changed_all();
         self.mutate(Invalidation::Clear, async move |distributed| {
             distributed.clear().await
         })

@@ -71,7 +71,8 @@ store follows, and each store's spec says how it works inside.
 | **Not guaranteed** | A lost invalidation without a `seq`, as a service in another language may send, is bounded only by the local `ttl_secs`. |
 | **Not guaranteed** | An invalidation lost just before its writer stops for good is bounded only by the local `ttl_secs` on a node that subscribed less than `heartbeat_interval_ms` earlier and hasn't heard from that writer yet. |
 | **Not guaranteed** | While a writer can't publish for longer than `heartbeat_timeout_ms`, other nodes clear when its heartbeats stop and again at its first heartbeat after, so a copy read in between can be stale until then. |
-| **Not guaranteed** | A read that overlaps a write on another node may copy the old value; the write's invalidation then evicts it. |
+| **Guaranteed** | A `get_or_set` doesn't store what it loaded over a `set`, `remove`, `remove_prefix` or `clear` made on its store or a clone while it loaded, nor, on a hybrid store, over another node's write it heard of by then. |
+| **Not guaranteed** | A read that overlaps a write on another node may copy the old value; the write's invalidation then evicts it. A `get_or_set` on a Redis store, or on a hybrid node that hears of another node's write only after its own, can store a value loaded before that write over it, for the entry's TTL. |
 | **Not guaranteed** | A read returns the entry as it was when the store looked the key up. A value whose `Clone` takes longer than the entry has left comes back already expired, as a Redis read can expire on its way back. |
 | **Not guaranteed** | A write the primary acknowledged just before a failover; see [Compatibility](compatibility.md). |
 | **Not guaranteed** | A Redis write held up on its way to the server (queued behind other commands, waiting for a reconnect, or resent after a failover) gives its entry that much longer: Redis counts down the time left from when it runs the write. |

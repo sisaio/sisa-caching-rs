@@ -315,6 +315,7 @@ impl<C: Clock> BackplaneWorker<C> {
 
         tracing::debug!(parent: &span, invalidation = ?message.invalidation, "applying an invalidation");
         METRICS.invalidation_received(store);
+        self.state.count_change(&message.invalidation);
         self.state
             .apply(&message.invalidation)
             .instrument(span)
