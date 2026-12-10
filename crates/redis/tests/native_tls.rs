@@ -25,13 +25,11 @@ async fn a_store_works_over_native_tls() {
 }
 
 #[tokio::test]
-async fn connect_refuses_a_server_the_system_does_not_trust() {
+async fn calls_fail_on_a_server_the_system_does_not_trust() {
     let tls = RedisTls::start_without_client_certificates().await;
+    let store = RedisCacheStore::connect("app", tls.url()).await.unwrap();
 
-    let error = RedisCacheStore::connect("app", tls.url())
-        .await
-        .err()
-        .unwrap();
+    let error = store.get::<String>("user:1").await.err().unwrap();
 
     assert!(
         error.to_string().contains("certificate verify failed"),

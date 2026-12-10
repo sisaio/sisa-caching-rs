@@ -373,6 +373,29 @@ async fn calls_fail_at_once_while_the_server_is_down_and_work_once_it_is_back() 
 }
 
 #[tokio::test]
+async fn a_store_starts_while_the_server_is_down_and_works_once_it_is_up() {
+    let redis = Redis::start_restartable().await;
+    redis.stop().await;
+
+    let started = Instant::now();
+    let store = store(&redis).await;
+
+    assert!(store.get::<String>(&key(1)).await.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+
+    redis.restart().await;
+
+    eventually("the store connects", async || {
+        store.set(&key(1), "ada".to_owned(), None).await.is_ok()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn get_or_set_callers_of_one_key_wait_for_no_other_load_while_the_server_is_down() {
     let redis = Redis::start_restartable().await;
     let store = store(&redis).await;

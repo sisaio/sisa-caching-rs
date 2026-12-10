@@ -24,13 +24,11 @@ async fn a_store_works_over_tls_with_a_private_ca_and_a_client_certificate() {
 }
 
 #[tokio::test]
-async fn connect_refuses_a_server_the_system_roots_do_not_trust() {
+async fn calls_fail_on_a_server_the_system_roots_do_not_trust() {
     let tls = RedisTls::start().await;
+    let store = RedisCacheStore::connect("app", tls.url()).await.unwrap();
 
-    let error = RedisCacheStore::connect("app", tls.url())
-        .await
-        .err()
-        .unwrap();
+    let error = store.get::<String>("user:1").await.err().unwrap();
 
     assert!(error.to_string().contains("UnknownIssuer"), "{error}");
 }

@@ -204,8 +204,10 @@ where
 impl RedisCacheStore {
     /// Connects to one server, such as `redis://127.0.0.1:6379`, or `rediss://` for TLS with the
     /// `tls-rustls` or `tls-native-tls` feature. `info` is a URL or a `redis::ConnectionInfo`.
-    /// The connection is built with [`connection_config`]: while the server is down a call fails
-    /// at once, and the next one connects again. For other timeouts, or for a cluster or
+    /// The connection is built with [`connection_config`] and opened on the first call, so this
+    /// succeeds while the server is down: until it is up, each call fails at once, and the next
+    /// one connects again. A URL it can't parse still fails here; a server whose certificate it
+    /// doesn't trust fails each call. For other timeouts, or for a cluster or
     /// Sentinel, build the connection and use `new`.
     pub async fn connect(name: &str, info: impl IntoConnectionInfo) -> crate::error::Result<Self> {
         Self::from_client(name, Client::open(info)?).await
@@ -239,7 +241,9 @@ impl RedisCacheStore {
     pub async fn from_client(name: &str, client: Client) -> crate::error::Result<Self> {
         KeyPrefix::validate(name)?;
 
-        let conn = ConnectionManager::new_with_config(client, connection_config()).await?;
+        // Connected on the first call, so a process starts while the server is down; until it is
+        // up, each call fails at once.
+        let conn = ConnectionManager::new_lazy_with_config(client, connection_config())?;
 
         Ok(Self::new(name, conn)?)
     }

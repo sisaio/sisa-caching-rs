@@ -22,7 +22,8 @@ is re-exported. `RedisCacheStore::connect` takes a URL for one server; `rediss:/
 one transaction: `DEL`, `HSET`, `PEXPIRE` with the remaining TTL. A read is `HMGET` and `PTTL` in
 one transaction, so the expiry comes from Redis, not from the writer's clock. It works over any
 `RedisConnection`: a `ConnectionManager` (the usual one, which reconnects on its own; with
-`connection_config()` a call while the server is down fails at once instead of waiting about 9 s), a
+`connection_config()` a call while the server is down fails at once instead of waiting about 9 s;
+`connect` opens it on the first call, so a process starts while the server is down), a
 `MultiplexedConnection`, a `ClusterConnection` or a `SentinelConnection`. `remove_prefix` and
 `clear` walk keys with `SCAN` and `UNLINK`, on each primary of a cluster. `SCAN MATCH` visits every
 key in the database, not only the store's, so their cost grows with the whole database: on one with
