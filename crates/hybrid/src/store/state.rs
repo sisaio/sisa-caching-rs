@@ -278,6 +278,13 @@ impl<C: Clock> State<C> {
         });
     }
 
+    /// Counts a change to every key, where invalidations may have been lost: a `get_or_set`
+    /// loading now may have read data from before one of them. Not on the first subscription,
+    /// which lost nothing this node could have heard.
+    pub(crate) fn count_lost_changes(&self) {
+        self.locker.changed_all();
+    }
+
     /// Counts a change to the keys `invalidation` covers in the `get_or_set` locker, so a load of
     /// one of them that runs now stores nothing. Not for this node's own writes: `set` counts
     /// those, and a `get_or_set` write must not stop itself.
@@ -312,8 +319,6 @@ impl<C: Clock> State<C> {
     /// only if the subscription is connected.
     #[tracing::instrument(name = "hybrid resync", skip_all, fields(store = %self.local_store.name(), connected = connected))]
     pub(crate) async fn resync(&self, connected: bool) {
-        // Invalidations may have been lost: a load running now may be from before one of them.
-        self.locker.changed_all();
         self.local_reads_enabled.store(false, Ordering::SeqCst);
         self.invalidate(&Invalidation::Clear).await;
         self.local_reads_enabled.store(connected, Ordering::SeqCst);

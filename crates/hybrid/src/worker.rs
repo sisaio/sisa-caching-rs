@@ -268,6 +268,7 @@ impl<C: Clock> BackplaneWorker<C> {
                 // serde's message can quote the payload, keys among it, so only debug shows it.
                 tracing::debug!(%store, %error, "the unreadable backplane message");
                 tracing::warn!(%store, error = ?error.classify(), "could not read a backplane message; clearing the local layer");
+                self.state.count_lost_changes();
                 return self.state.resync(true).await;
             }
         };
@@ -300,6 +301,7 @@ impl<C: Clock> BackplaneWorker<C> {
         };
 
         METRICS.local_cleared(store, reason);
+        self.state.count_lost_changes();
         self.state.resync(true).await;
     }
 
@@ -350,6 +352,7 @@ impl<C: Clock> BackplaneWorker<C> {
                     // Copies made before this subscription may have missed invalidations.
                     if std::mem::replace(&mut subscribed_before, true) {
                         METRICS.local_cleared(store, "resubscribed");
+                        state.count_lost_changes();
                     }
                     state.resync(true).await;
                     METRICS.backplane_connected(store, true);
@@ -376,6 +379,7 @@ impl<C: Clock> BackplaneWorker<C> {
                                 if !gone.is_empty() {
                                     METRICS.local_cleared(store, "peer_lost");
                                     tracing::warn!(%store, nodes = ?gone, "heartbeats stopped; clearing the local layer");
+                                    state.count_lost_changes();
                                     state.resync(true).await;
                                 }
                             }
@@ -384,6 +388,7 @@ impl<C: Clock> BackplaneWorker<C> {
 
                     tracing::warn!(%store, %error, "backplane subscription lost; reading through until it is back");
 
+                    state.count_lost_changes();
                     state.resync(false).await;
                     METRICS.backplane_connected(store, false);
                     backoff.lost(subscribed_at.elapsed());

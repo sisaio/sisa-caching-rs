@@ -50,8 +50,10 @@ Rules every store follows:
   and loads without it: nothing it loads would reach the callers behind it, so they don't wait
   for it. A read that fails alone, as on a value of another type, keeps the lock.
 - **A load never stores over a change.** The `Locker` also counts changes to 64 slots of keys:
-  `set`, `remove`, `remove_prefix` and `clear` count theirs before they touch the store, and a
-  hybrid store counts the invalidations it hears from other nodes. `get_or_set` reads its key's
+  `set`, `remove`, `remove_prefix` and `clear` count theirs before they touch the store. A hybrid
+  store counts the invalidations it hears from other nodes, and a change to every key when it may
+  have missed some: on a resubscription, a gap, a lost peer or a lost connection, but not on its
+  first subscription. `get_or_set` reads its key's
   count before it loads and again before and after it stores. Moved before: it returns the loaded
   value without storing it. Moved after: it removes what it stored, since the change may have
   landed first. A write that `get_or_set` makes counts no change, or it would stop itself.
