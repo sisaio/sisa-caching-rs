@@ -358,6 +358,8 @@ where
 
     #[tracing::instrument(level = "debug", name = "redis remove", skip_all, fields(key = %self.name.format_key(key)), err(level = "debug"))]
     async fn remove(&self, key: &str) -> crate::error::Result<bool> {
+        self.locker.changed(key);
+
         let removed: usize = redis::cmd("UNLINK")
             .arg(self.name.format_key(key))
             .query_async(&mut self.conn.clone())
@@ -369,12 +371,13 @@ where
     #[tracing::instrument(level = "debug", name = "redis remove_prefix", skip_all, fields(store = %self.name, %prefix), err(level = "debug"))]
     async fn remove_prefix(&self, prefix: &str) -> crate::error::Result<usize> {
         KeyPrefix::validate(prefix)?;
-
+        self.locker.changed_all();
         self.unlink(Some(prefix)).await
     }
 
     #[tracing::instrument(level = "debug", name = "redis clear", skip_all, fields(store = %self.name), err(level = "debug"))]
     async fn clear(&self) -> crate::error::Result<()> {
+        self.locker.changed_all();
         self.unlink(None).await?;
 
         Ok(())

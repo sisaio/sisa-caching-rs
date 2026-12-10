@@ -558,6 +558,8 @@ impl<C: Clock> CacheStore for InMemoryCacheStore<C> {
 
     #[tracing::instrument(level = "debug", name = "memory remove", skip_all, fields(key = %self.name.format_key(key)))]
     async fn remove(&self, key: &str) -> Result<bool, CacheError> {
+        self.locker.changed(key);
+
         let removed = write(self.entries.shard(key)).remove(key);
 
         if removed.is_some() {
@@ -578,6 +580,9 @@ impl<C: Clock> CacheStore for InMemoryCacheStore<C> {
     #[tracing::instrument(level = "debug", name = "memory remove_prefix", skip_all, fields(store = %self.name, %prefix))]
     async fn remove_prefix(&self, prefix: &str) -> Result<usize, CacheError> {
         let prefix = KeyPrefix::new(prefix)?;
+
+        self.locker.changed_all();
+
         let now = self.clock.instant();
         let mut removed = Vec::new();
 
@@ -596,6 +601,8 @@ impl<C: Clock> CacheStore for InMemoryCacheStore<C> {
 
     #[tracing::instrument(level = "debug", name = "memory clear", skip_all, fields(store = %self.name))]
     async fn clear(&self) -> Result<(), CacheError> {
+        self.locker.changed_all();
+
         // Clones share the name, so every key in the maps is this store's: take each map whole.
         let cleared: Vec<EntryMap> = self
             .entries
@@ -1244,6 +1251,44 @@ mod tests {
             store.get::<String>(&user).await.unwrap().as_deref(),
             Some("ada")
         );
+    }
+
+    #[tokio::test]
+    async fn get_or_set_stores_nothing_when_the_key_changes_while_it_loads() {
+        let store = store(&ManualClock::new(), InMemoryCacheSettings::default());
+        let user = key(1);
+
+        for change in ["remove", "remove_prefix", "clear", "set"] {
+            let (started, start) = tokio::sync::oneshot::channel();
+            let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+            let load = async move || {
+                started.send(()).unwrap();
+                finished.await.unwrap();
+
+                Ok::<_, Infallible>("before".to_owned())
+            };
+            let mut loading = Box::pin(store.get_or_set(&user, load, None));
+
+            // The load reads the record, then the record changes and its key is dropped.
+            assert!((&mut loading).now_or_never().is_none());
+            start.await.unwrap();
+            match change {
+                "remove" => _ = store.remove(&user).await.unwrap(),
+                "remove_prefix" => _ = store.remove_prefix("user").await.unwrap(),
+                "clear" => store.clear().await.unwrap(),
+                _ => store.set(&user, "after".to_owned(), None).await.unwrap(),
+            }
+            finish.send(()).unwrap();
+
+            assert_eq!(loading.await.as_deref(), Ok("before"), "{change}");
+            let expected = (change == "set").then(|| "after".to_owned());
+            assert_eq!(
+                store.get::<String>(&user).await.unwrap(),
+                expected,
+                "{change}"
+            );
+            store.clear().await.unwrap();
+        }
     }
 
     #[tokio::test]

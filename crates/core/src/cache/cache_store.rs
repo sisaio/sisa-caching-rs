@@ -40,6 +40,29 @@ fn record_outcome<S, T>(
     }
 }
 
+/// What `set` writes, with `options` checked and the store's default TTL, without counting a
+/// change: `get_or_set` writes through it too.
+async fn write<S, CV>(
+    store: &S,
+    key: &str,
+    value: CV,
+    options: Option<CacheOptions>,
+) -> Result<(), S::Error>
+where
+    S: CacheStore + ?Sized,
+    CV: CacheValue,
+{
+    let options = options.unwrap_or_default();
+
+    options.validate()?;
+
+    let ttl = options.ttl().or(store.cache_settings().default_ttl());
+
+    store
+        .set_entry(key, CacheEntry::new(value, store.clock().now(), ttl))
+        .await
+}
+
 /// The body of `get_or_set`, under the store's own locks and clock.
 ///
 /// Runs in a `cache get_or_set` debug span with the full key, and records each load's duration and
@@ -60,17 +83,28 @@ where
     E: Send,
 {
     let (settings, locker, clock) = (store.cache_settings(), store.locker(), store.clock());
-    // Loads, records how long it took, and stores what it got.
+    // Loads, records how long it took, and stores what it got, unless the key changed meanwhile:
+    // what it loaded may be from before that change, and storing it would undo the change.
     let load_and_set = async move || {
+        let seen = locker.changes(key);
         let started = Instant::now();
         let loaded = load().await;
 
         METRICS.loaded(store.name(), started.elapsed(), loaded.is_ok());
 
-        if let Ok(value) = &loaded {
-            let stored = store.set(key, value.clone(), options).await;
+        if let Ok(value) = &loaded
+            && locker.changes(key) == seen
+        {
+            let stored = write(store, key, value.clone(), options).await;
 
             record_outcome(store, "set", &locker.writes_failing, &stored);
+
+            // A change that came between the check and the write: its write or removal may have
+            // landed first, so this one goes again. The change counts before it lands, so one
+            // that isn't seen here lands after this write.
+            if locker.changes(key) != seen {
+                _ = store.remove(key).await;
+            }
         }
 
         loaded
@@ -279,14 +313,10 @@ pub trait CacheStore: crate::sealed::Sealed + Send + Sync {
         options: impl Into<Option<CacheOptions>> + Send,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async move {
-            let options = options.into().unwrap_or_default();
+            // Counted first, so a `get_or_set` loading this key doesn't store over it.
+            self.locker().changed(key);
 
-            options.validate()?;
-
-            let ttl = options.ttl().or(self.cache_settings().default_ttl());
-
-            self.set_entry(key, CacheEntry::new(value, self.clock().now(), ttl))
-                .await
+            write(self, key, value, options.into()).await
         }
     }
 
@@ -303,8 +333,11 @@ pub trait CacheStore: crate::sealed::Sealed + Send + Sync {
     /// Returns the value under `key`, or runs `load` when there is none, then stores and returns
     /// what it gives. Of the callers on this store and its clones, one per key runs `load`; the
     /// others wait for it and get what it stored, or after `lock_timeout_ms` run `load` too. Other
-    /// stores, such as those in other processes, load on their own, and a write made while `load`
-    /// runs can be overwritten by its result. With `refresh_threshold` set, a value past that
+    /// stores, such as those in other processes, load on their own. When the key is set or removed
+    /// on this store or its clones while `load` runs, or a hybrid store hears of another node's
+    /// change to it, the loaded value is returned but not stored, since it may be from before the
+    /// change. A change on another node that this one hears of only after the write can still be
+    /// overwritten. With `refresh_threshold` set, a value past that
     /// share of its TTL is loaded again by one caller, while the others get the cached value; if
     /// that load fails, its caller gets the cached value as long as the store still holds it.
     ///

@@ -74,6 +74,48 @@ async fn every_write_evicts_only_the_copies_it_changes_on_other_nodes() {
 }
 
 #[tokio::test]
+async fn a_load_does_not_store_over_a_write_another_node_made_while_it_ran() {
+    let redis = Redis::start().await;
+
+    for write in WRITES {
+        let distributed = memory("users");
+        let writer = node(&distributed, &redis).await;
+        let reader = node(&distributed, &redis).await;
+        let seen = reader.locker().changes(&key(1));
+        let (started, start) = tokio::sync::oneshot::channel();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let load = async move || {
+            started.send(()).unwrap();
+            finished.await.unwrap();
+
+            Ok::<_, CacheError>("loaded".to_owned())
+        };
+        let loading = tokio::spawn({
+            let reader = reader.clone();
+
+            async move { reader.get_or_set(&key(1), load, None).await }
+        });
+
+        // The reader has read the record; then the writer changes it and its message arrives.
+        start.await.unwrap();
+        write.run(&writer).await.unwrap();
+        eventually(
+            &format!("{write:?}: the reader hears of the write"),
+            async || reader.locker().changes(&key(1)) != seen,
+        )
+        .await;
+        finish.send(()).unwrap();
+
+        assert_eq!(loading.await.unwrap().unwrap(), "loaded", "{write:?}");
+        assert_eq!(
+            distributed.get::<String>(&key(1)).await.unwrap().as_deref(),
+            write.result(),
+            "{write:?}: the write stands"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_node_skips_its_own_invalidations() {
     let redis = Redis::start().await;
     let node = node(&memory("users"), &redis).await;

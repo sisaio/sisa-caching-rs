@@ -2,7 +2,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -58,17 +61,71 @@ impl std::fmt::Debug for KeyGuard<'_> {
 /// It also keeps whether the store's last read and last write inside `get_or_set` failed, so a
 /// run of failures logs once, and callers stop waiting for each other's loads while nothing they
 /// load gets stored.
-#[derive(Debug, Default)]
+///
+/// And it counts the changes to each slot of keys (a `set`, a removal, or another node's
+/// invalidation), so `get_or_set` can tell that a key changed while it loaded and not store what
+/// it loaded over the change. Keys share 64 slots, so a change to one key also stops a load of
+/// another now and then, which only costs that load its write.
+#[derive(Debug)]
 pub struct Locker {
     locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     pub(crate) reads_failing: AtomicBool,
     pub(crate) writes_failing: AtomicBool,
+    changes: [AtomicU64; CHANGE_SLOTS],
+}
+
+/// How many counters [`Locker::changes`] spreads the keys over.
+const CHANGE_SLOTS: usize = 64;
+
+// Arrays of over 32 items have no `Default`.
+impl Default for Locker {
+    fn default() -> Self {
+        Self {
+            locks: StdMutex::default(),
+            reads_failing: AtomicBool::default(),
+            writes_failing: AtomicBool::default(),
+            changes: std::array::from_fn(|_| AtomicU64::default()),
+        }
+    }
 }
 
 impl Locker {
     /// An empty locker, the same as `Locker::default()`.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How many times `key`'s slot has changed: read before a load and again after it.
+    pub fn changes(&self, key: &str) -> u64 {
+        self.slot(key).load(Ordering::SeqCst)
+    }
+
+    /// Counts a change to `key`. A store calls it before it writes or removes the key, so a load
+    /// that checks after its own write either sees the change or is overwritten by it.
+    pub fn changed(&self, key: &str) {
+        self.slot(key).fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Counts a change to every key, for a removal by prefix, a clear, or a lost invalidation.
+    pub fn changed_all(&self) {
+        for slot in &self.changes {
+            slot.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// FxHash's step, as in rustc-hash 1, and as the memory store picks its maps: a keyed hash
+    /// costs every `set` and removal about 9 ns more, and a key chosen to share a slot only
+    /// costs a load its write.
+    fn slot(&self, key: &str) -> &AtomicU64 {
+        let hash = key.as_bytes().chunks(8).fold(0_u64, |hash, chunk| {
+            let mut word = [0; 8];
+
+            word[..chunk.len()].copy_from_slice(chunk);
+            (hash.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x517c_c1b7_2722_0a95)
+        });
+
+        // The multiply mixes the high bits best, so they pick the slot.
+        &self.changes[((u128::from(hash) * CHANGE_SLOTS as u128) >> 64) as usize]
     }
 
     /// Waits for, then holds, the lock for `key` until the guard is dropped.

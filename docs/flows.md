@@ -63,6 +63,12 @@ sequenceDiagram
     end
 ```
 
+Every `set(key, value)` above stores only if the key didn't change while `load()` ran: a `set`,
+`remove`, `remove_prefix` or `clear` on this store or its clones, or an invalidation a hybrid store
+heard from another node. A changed key gets the loaded value back but nothing stored, since the
+value may be from before the change; a change that comes during the write makes the caller remove
+what it wrote.
+
 If the lock wait times out, the caller loads without the lock and logs a warning. If the second
 read fails, for example because a value of another type is there, the loaded value is stored over
 it.
