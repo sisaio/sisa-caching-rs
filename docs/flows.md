@@ -43,13 +43,10 @@ sequenceDiagram
         end
     else missing, or the read failed
         Store->>Lock: lock(key), waiting up to lock_timeout_ms
-        alt the read failed, and so did the store's last write
-            Store->>Lock: unlock(key)
-            Store->>Loader: load()
-            Loader-->>Store: value
-            Store->>Store: set(key, value)
-            Store-->>App: value
-        else the store works, or only the read failed
+        alt the caller before loaded it during the wait, and couldn't store it
+            Lock-->>Store: the value it left
+            Store-->>App: that value
+        else nothing left on the lock
             Store->>Store: get_entry(key) again
             alt another caller stored it meanwhile
                 Store-->>App: that value
@@ -57,6 +54,9 @@ sequenceDiagram
                 Store->>Loader: load()
                 Loader-->>Store: value
                 Store->>Store: set(key, value)
+                opt the store refused it
+                    Store->>Lock: leave the value for the callers waiting
+                end
                 Store-->>App: value
             end
         end
@@ -73,10 +73,15 @@ If the lock wait times out, the caller loads without the lock and logs a warning
 read fails, for example because a value of another type is there, the loaded value is stored over
 it.
 
-While the store can't be reached, both the read and the write fail, so what one caller loads
-never reaches the others: taking turns at the lock would only make each wait for the loads before
-its own. A caller whose read failed, once a write inside `get_or_set` has failed too, gives the
-lock back before it loads, so callers of one key load side by side until a write works again.
+While the store can't be reached, or refuses writes as a full Redis under `noeviction` does, what
+one caller loads can't reach the others through the store. So the caller leaves it on the key's
+lock, and each caller that was waiting for that load takes it without reading or loading again:
+one call per key at a time runs `load`, as when the store works. A caller that comes after the
+load reads, and loads, again. A hybrid store also keeps the value in its local layer, so its
+later reads get it from memory ([Hybrid read](#hybrid-read)).
+
+`refresh_threshold` comes from the call's `CacheOptions` when it sets one, else from the store's
+settings.
 
 ## Memory store write
 
@@ -162,14 +167,24 @@ sequenceDiagram
     else local miss, or local reads off
         Hybrid->>Hybrid: note the key's generation
         Hybrid->>Redis: get_entry(key)
-        Redis-->>Hybrid: entry or none
-        opt found and local reads on
-            Hybrid->>Local: copy the entry, if the generation is unchanged
-            Note over Hybrid,Local: An invalidation waits for a copy in progress, then evicts it.
+        alt answered
+            Redis-->>Hybrid: entry or none
+            opt found and local reads on
+                Hybrid->>Local: copy the entry, if the generation is unchanged
+                Note over Hybrid,Local: An invalidation waits for a copy in progress, then evicts it.
+            end
+            Hybrid-->>App: entry or none
+        else failed
+            Redis-->>Hybrid: an error
+            Hybrid->>Local: get_entry(key), even with local reads off
+            Hybrid-->>App: the local copy, counted as a failed get, else the error
         end
-        Hybrid-->>App: entry or none
     end
 ```
+
+The local copy a failed read gets is one the node already held, or one a write the distributed
+store refused kept ([Hybrid write](#hybrid-write-and-invalidation)). The clear when the backplane
+subscribes again drops them.
 
 ## Hybrid write and invalidation
 
@@ -194,6 +209,9 @@ sequenceDiagram
     A->>Redis: set_entry(key, entry)
     Redis-->>A: ok or error
     A->>LA: bump generation, evict key again
+    opt Redis refused the entry, and the key didn't change meanwhile
+        A->>LA: keep the entry, even with local reads off
+    end
     A-->>App: the Redis result
     loop in the background, up to 3 tries, 50 then 100 ms apart
         A->>Bus: publish Invalidation::Key(key)
@@ -202,6 +220,11 @@ sequenceDiagram
     W->>W: skip A's own messages
     W->>LB: bump generation, evict key
 ```
+
+A `set` or `set_entry` that Redis refused keeps its entry in node A's local layer, so node A
+serves it until Redis is back ([ADR-0008](adr/0008-a-node-keeps-what-the-distributed-store-refuses.md)).
+The entry is kept only if no `set` or removal of the key on node A, and no invalidation of it from
+another node, came after the write started. Removals keep nothing.
 
 If every publish try fails, the write has already returned the Redis result. The failure is
 counted, and the first of a run logs a warning. Node A's first heartbeat after this write, and

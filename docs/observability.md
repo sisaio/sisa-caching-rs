@@ -32,8 +32,9 @@ set of counters, and one series in the SDK, for every tenant it ever saw.
 
 Worth an alert ([Failures](architecture.md#failures) says what causes each and how stale
 reads can get meanwhile):
-- `errors` above 0: the store can't be reached, or holds data the code can't read, and every
-  `get_or_set` meanwhile runs its loader.
+- `errors` above 0: the store can't be reached, refuses writes, or holds data the code can't
+  read. Meanwhile one `get_or_set` per key at a time runs its loader, and a hybrid node serves
+  what it holds in memory.
 - `publish.failures` above 0: other nodes clear their local layers once the writer's heartbeats
   cover the lost write, usually a second later, so hit rates dip.
 - `invalidations.delivered` falling while writes go on: a node stopped listening.
@@ -86,7 +87,12 @@ that operation logs `store calls work again` at info. So an outage logs two line
 operation, however many calls fail, while `sisa.caching.errors` counts each failure. A failure
 that comes and goes, such as one key holding data that no longer decodes, logs a pair each time.
 
-A hybrid store does the same for the invalidations it can't publish: the first of a run logs a
+A hybrid store does the same for the distributed reads it answers from its local copy because
+they failed: the first of a run logs a warning with the store and the error, and the next read
+the distributed store answers logs `distributed reads work again` at info, while
+`sisa.caching.errors` counts each one with `operation` `get`.
+
+It does the same for the invalidations it can't publish: the first of a run logs a
 warning with the store, the `kind` and the error, and the next one it publishes logs `invalidations
 are published again` at info, while `sisa.caching.publish.failures` counts each failure.
 

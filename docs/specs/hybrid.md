@@ -20,12 +20,17 @@ settings, `HybridCacheSettings` with `LocalSettings` and `BackplaneWorkerSetting
 `HybridCacheStore` puts a memory store (the local layer) in front of any `CacheStore` (usually
 Redis), and uses `RedisBackplane` (Redis pub/sub) to tell other nodes about writes.
 - **Read:** local layer first; on a miss, the distributed store, then copy the entry into the
-  local layer.
+  local layer. A read the distributed store fails gets the local copy, if there is one, even
+  while local reads are off, and counts a `get` in `sisa.caching.errors`.
 - **Write:** evict locally, write the distributed store, evict again, publish an
   invalidation (a key, a prefix, or clear). The steps after the first eviction run in their own
   task, so a cancelled caller can't stop the publish. The call returns after the second eviction,
   or for a prefix once its keys read as misses, as its walk runs on the blocking pool; the
-  publish and its retries finish in the background.
+  publish and its retries finish in the background. A `set_entry` the distributed store refuses
+  then keeps its entry in the local layer, unless the key changed since it started, so the node
+  serves what `get_or_set` loads from memory while the store is down or full. The clear when the
+  backplane subscribes again drops those copies
+  ([ADR-0008](../adr/0008-a-node-keeps-what-the-distributed-store-refuses.md)).
 - **Generations:** each key hashes to one of 64 counters. An invalidation bumps the counter before
   it evicts, and a read only copies into the local layer if the counter didn't move. An
   invalidation waits for a copy in progress, so a slow read can't put back a value that was just
@@ -78,6 +83,8 @@ On top of [what `get_or_set` logs and doesn't return](core.md#errors), the hybri
 these as warnings, because the caller still gets a correct answer:
 - a publish failed after three tries, logged at the first failure of a run and counted each
   time;
+- a distributed read failed and the local copy answered it, logged at the first of a run, with
+  `distributed reads work again` at info once one works, and counted each time;
 - the backplane subscription was lost or couldn't be made;
 - a backplane message couldn't be read, or an invalidation went missing, which clears the local
   layer.

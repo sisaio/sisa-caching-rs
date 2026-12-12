@@ -1,7 +1,11 @@
 //! Hybrid nodes on a real Redis: memory local layers, the Redis store, and the Redis pub/sub
 //! backplane. Each test starts its own server in Docker.
 
-use std::time::{Duration, SystemTime};
+use std::{
+    convert::Infallible,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, SystemTime},
+};
 
 use crate::common::{
     assert_a_write_reaches, fast_heartbeats, fast_retries, key, local_value, start,
@@ -324,4 +328,55 @@ async fn the_stop_message_counts_a_write_that_returned_just_before_it() {
             ("stopping".to_owned(), Some(1))
         ]
     );
+}
+
+#[tokio::test]
+async fn while_redis_is_down_a_node_loads_a_key_once_and_serves_it_from_memory_until_redis_is_back()
+{
+    let redis = Redis::start_restartable().await;
+    let node = start(
+        HybridCacheStore::connect("users", redis.url(), &fast_retries())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let loads = AtomicUsize::new(0);
+    let load = async || {
+        loads.fetch_add(1, Ordering::SeqCst);
+
+        Ok::<_, Infallible>("ada".to_owned())
+    };
+
+    redis.stop().await;
+    eventually("the node notices", async || !node.local_reads_enabled()).await;
+
+    for _ in 0..3 {
+        assert_eq!(
+            node.get_or_set(&key(1), load, None).await.as_deref(),
+            Ok("ada")
+        );
+    }
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        node.get::<String>(&key(1)).await.unwrap().as_deref(),
+        Some("ada")
+    );
+
+    redis.restart().await;
+    eventually("the node subscribes again", async || {
+        node.local_reads_enabled()
+    })
+    .await;
+
+    assert_eq!(
+        local_value(&node, &key(1)).await,
+        None,
+        "the copy is dropped"
+    );
+    eventually("reads reach Redis, which holds nothing", async || {
+        node.get::<String>(&key(1))
+            .await
+            .is_ok_and(|value| value.is_none())
+    })
+    .await;
 }

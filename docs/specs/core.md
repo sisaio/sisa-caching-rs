@@ -40,15 +40,19 @@ Rules every store follows:
   the Rust value itself as `Arc<dyn Any>`, so reading it as another type is
   `CacheError::TypeMismatch`. Redis keeps JSON, so reading it as another type is a decode error.
 - **TTLs.** Settings and per-call TTLs are capped at 365 days, checked once in each settings
-  type's `validate` and in `CacheOptions::validate`.
+  type's `validate` and in `CacheOptions::validate`, which also keeps a per-call refresh
+  threshold between 0 and 1, as the store's must be.
 - **`set` and `get_or_set`** are default methods of `CacheStore`, written once on top of each
   store's `get_entry` and `set_entry`. `get_or_set` takes a per-key lock, waits up to
   `lock_timeout_ms`, reads again under the lock, and only then loads. Past
+  the refresh threshold, the call's `CacheOptions::with_refresh_threshold` or else the store's
   `refresh_threshold`, the first caller to take the lock reads again too, and reloads unless
-  another caller has just refreshed the entry; the others get the cached value. A caller whose
-  read failed, while the store's last write inside `get_or_set` failed too, gives the lock back
-  and loads without it: nothing it loads would reach the callers behind it, so they don't wait
-  for it. A read that fails alone, as on a value of another type, keeps the lock.
+  another caller has just refreshed the entry; the others get the cached value. A failing store
+  never gives the lock up: a caller that loaded under it and couldn't store the value leaves it on
+  the lock (`KeyGuard::share`), and the callers that were waiting for that load take it instead
+  of reading or loading again. One that comes after the load doesn't, so it never gets a value
+  older than its call
+  ([ADR-0008](../adr/0008-a-node-keeps-what-the-distributed-store-refuses.md)).
 - **A load never stores over a change.** The `Locker` also counts changes to 64 slots of keys:
   `set`, `remove`, `remove_prefix` and `clear` count theirs before they touch the store. A hybrid
   store counts the invalidations it hears from other nodes, and a change to every key when it may
