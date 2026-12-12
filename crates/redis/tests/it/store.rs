@@ -2,7 +2,10 @@
 
 use std::{
     convert::Infallible,
-    future::pending,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -20,7 +23,6 @@ use sisa_caching_redis::{
     store::RedisCacheStore,
 };
 use sisa_caching_testing::{Redis, eventually};
-use tokio::sync::oneshot;
 
 fn key(key: u32) -> CacheKey {
     CacheKey::new("user", key).unwrap()
@@ -396,35 +398,31 @@ async fn a_store_starts_while_the_server_is_down_and_works_once_it_is_up() {
 }
 
 #[tokio::test]
-async fn get_or_set_callers_of_one_key_wait_for_no_other_load_while_the_server_is_down() {
+async fn get_or_set_callers_of_one_key_share_one_load_while_the_server_is_down() {
     let redis = Redis::start_restartable().await;
     let store = store(&redis).await;
     let user = key(1);
-    let load = async || Ok::<_, Infallible>("ada".to_owned());
+    let loads = Arc::new(AtomicUsize::new(0));
 
     redis.stop().await;
-    // The first call finds that the store fails its write as well as its read.
-    assert_eq!(
-        store.get_or_set(&user, load, None).await.as_deref(),
-        Ok("ada")
-    );
 
-    // A load that never ends, which under the key's lock would hold up every other caller.
-    let (started, loading) = oneshot::channel();
-    let never_ends = async move || {
-        started.send(()).unwrap();
-        pending::<Result<String, Infallible>>().await
-    };
-    let mut stuck = Box::pin(store.get_or_set(&user, never_ends, None));
+    let callers = (0..20).map(|_| {
+        let (store, user, loads) = (store.clone(), user.clone(), Arc::clone(&loads));
 
-    tokio::select! {
-        _ = &mut stuck => unreachable!("the load never ends"),
-        signal = loading => signal.unwrap(),
+        tokio::spawn(async move {
+            let load = async || {
+                loads.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                Ok::<_, Infallible>("ada".to_owned())
+            };
+
+            store.get_or_set(&user, load, None).await
+        })
+    });
+
+    for caller in callers.collect::<Vec<_>>() {
+        assert_eq!(caller.await.unwrap().as_deref(), Ok("ada"));
     }
-
-    let loaded = tokio::time::timeout(Duration::from_secs(1), store.get_or_set(&user, load, None))
-        .await
-        .expect("waited for the other caller's load");
-
-    assert_eq!(loaded.as_deref(), Ok("ada"));
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
 }

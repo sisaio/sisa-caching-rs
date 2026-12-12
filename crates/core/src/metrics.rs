@@ -9,7 +9,7 @@
 //! | `sisa.caching.hits` | counter | Reads that found a live entry |
 //! | `sisa.caching.misses` | counter | Reads that returned no value: nothing there, an expired entry, or a value that doesn't read as the requested type |
 //! | `sisa.caching.load.duration` | histogram, seconds | How long each `get_or_set` loader ran, with `outcome` `ok` or `error` |
-//! | `sisa.caching.errors` | counter | Store calls inside `get_or_set` that failed, with `operation` `get` for a read or `set` for storing what it loaded |
+//! | `sisa.caching.errors` | counter | Store calls inside `get_or_set` that failed, and distributed reads a hybrid store answered from its local copy because they failed, with `operation` `get` for a read or `set` for storing what it loaded |
 //! | `sisa.caching.evictions` | counter | Entries a full memory store dropped to make room |
 //! | `sisa.caching.invalidations.received` | counter | Other nodes' invalidations a hybrid store applied |
 //! | `sisa.caching.invalidations.delivered` | counter | Subscribers the server delivered a hybrid store's invalidations to, as `PUBLISH` reports, the publishing node's own included |
@@ -29,8 +29,10 @@
 //!
 //! `errors` counts only the calls `get_or_set` makes, whose failures it handles itself: a failed
 //! read loads, and a failed store returns the loaded value without caching it. With the store
-//! down, each `get_or_set` counts two `get` errors, one per read, and a `set` error. A call the
-//! application makes returns its error instead.
+//! down, a `get_or_set` that loads counts a `get` error for each read and a `set` error, and one
+//! that gets the value a caller before it loaded counts one `get` error. A call the application
+//! makes returns its error instead, unless a hybrid store answers it from its local copy, which
+//! counts a `get` error too.
 //!
 //! `invalidations.delivered` grows by the number of listening nodes for each invalidation. On a
 //! cluster, `SPUBLISH` counts only the subscribers on the node that took it.
@@ -205,8 +207,9 @@ impl CacheMetrics {
     }
 
     /// Counts one store call inside `get_or_set` that failed: `get` for a read, `set` for storing
-    /// what it loaded.
-    pub(crate) fn failed(&self, store: &KeyPrefix, operation: &'static str) {
+    /// what it loaded. A hybrid store also counts a `get` for each distributed read that failed
+    /// while its local copy answered.
+    pub fn failed(&self, store: &KeyPrefix, operation: &'static str) {
         self.errors.add(
             1,
             &[
@@ -300,7 +303,9 @@ pub static METRICS: LazyLock<CacheMetrics> = LazyLock::new(|| {
             .build(),
         errors: meter
             .u64_counter("sisa.caching.errors")
-            .with_description("Store calls inside get_or_set that failed")
+            .with_description(
+                "Store calls inside get_or_set that failed, and failed hybrid reads a local copy answered",
+            )
             .build(),
         evictions: meter
             .u64_counter("sisa.caching.evictions")

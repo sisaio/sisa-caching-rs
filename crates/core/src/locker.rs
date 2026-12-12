@@ -1,21 +1,43 @@
 //! The per-key locks `get_or_set` loads under.
 
 use std::{
+    any::Any,
     collections::HashMap,
     sync::{
         Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
+
+/// A value a lock holder loaded but couldn't store, kept for the callers waiting behind it, and
+/// when it was loaded.
+struct Shared {
+    value: Box<dyn Any + Send + Sync>,
+    loaded: Instant,
+}
+
+// Shows when the value was loaded, never the value.
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Shared")
+            .field("loaded", &self.loaded)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One key's mutex, which holds what its last holder shared.
+type KeyMutex = Mutex<Option<Shared>>;
 
 /// A share of one key's mutex. The last share to go removes the mutex from the map.
 struct Claim<'a> {
     locker: &'a Locker,
     key: String,
     /// `None` once dropped.
-    mutex: Option<Arc<Mutex<()>>>,
+    mutex: Option<Arc<KeyMutex>>,
 }
 
 // Gives up the share, and removes the key's mutex if it was the last one.
@@ -28,10 +50,15 @@ impl Drop for Claim<'_> {
         // mutex in the map. It is the map's own `Arc`, so the count needs no second lookup.
         let mut locks = self.locker.lock_registry();
         let mutex = self.mutex.take();
+        let removed = if mutex.is_some_and(|mutex| Arc::strong_count(&mutex) == 2) {
+            locks.remove(&self.key)
+        } else {
+            None
+        };
 
-        if mutex.is_some_and(|mutex| Arc::strong_count(&mutex) == 2) {
-            locks.remove(&self.key);
-        }
+        // A shared value goes with the mutex, and is freed once the map is unlocked.
+        drop(locks);
+        drop(removed);
     }
 }
 
@@ -39,8 +66,31 @@ impl Drop for Claim<'_> {
 #[must_use]
 pub struct KeyGuard<'a> {
     // Fields drop in order: release the mutex, then give up the claim on it.
-    _guard: OwnedMutexGuard<()>,
+    guard: OwnedMutexGuard<Option<Shared>>,
     claim: Claim<'a>,
+}
+
+impl KeyGuard<'_> {
+    /// The value an earlier holder of this lock loaded at or after `since` and shared, if it is a
+    /// `CV`. A caller passes the time its call started, so it takes only a value loaded while it
+    /// was already waiting, never one older than its call.
+    pub fn shared<CV: Clone + 'static>(&self, since: Instant) -> Option<CV> {
+        let shared = self
+            .guard
+            .as_ref()
+            .filter(|shared| shared.loaded >= since)?;
+
+        shared.value.downcast_ref::<CV>().cloned()
+    }
+
+    /// Leaves `value`, loaded at `loaded`, for the callers waiting on this lock, as when the store
+    /// couldn't keep it. It goes once nobody holds or waits on the lock.
+    pub fn share<CV: Send + Sync + 'static>(&mut self, value: CV, loaded: Instant) {
+        *self.guard = Some(Shared {
+            value: Box::new(value),
+            loaded,
+        });
+    }
 }
 
 // Shows the key held; the mutex guard has nothing to show.
@@ -58,9 +108,11 @@ impl std::fmt::Debug for KeyGuard<'_> {
 /// `lock` calls for one key wait on each other; calls for different keys never do. `try_lock`
 /// never waits.
 ///
+/// A holder can leave what it loaded for the callers waiting behind it, through
+/// [`KeyGuard::share`], so they don't load it again when the store couldn't keep it.
+///
 /// It also keeps whether the store's last read and last write inside `get_or_set` failed, so a
-/// run of failures logs once, and callers stop waiting for each other's loads while nothing they
-/// load gets stored.
+/// run of failures logs once.
 ///
 /// And it counts the changes to each slot of keys (a `set`, a removal, or another node's
 /// invalidation), so `get_or_set` can tell that a key changed while it loaded and not store what
@@ -68,7 +120,7 @@ impl std::fmt::Debug for KeyGuard<'_> {
 /// another now and then, which only costs that load its write.
 #[derive(Debug)]
 pub struct Locker {
-    locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    locks: StdMutex<HashMap<String, Arc<KeyMutex>>>,
     pub(crate) reads_failing: AtomicBool,
     pub(crate) writes_failing: AtomicBool,
     changes: [AtomicU64; CHANGE_SLOTS],
@@ -133,10 +185,7 @@ impl Locker {
         let (claim, mutex) = self.claim(key);
         let guard = mutex.lock_owned().await;
 
-        KeyGuard {
-            _guard: guard,
-            claim,
-        }
+        KeyGuard { guard, claim }
     }
 
     /// Takes the lock for `key` only if it is free right now.
@@ -144,14 +193,11 @@ impl Locker {
         let (claim, mutex) = self.claim(key);
         let guard = mutex.try_lock_owned().ok()?;
 
-        Some(KeyGuard {
-            _guard: guard,
-            claim,
-        })
+        Some(KeyGuard { guard, claim })
     }
 
     /// A share of `key`'s mutex, and the mutex to lock.
-    fn claim(&self, key: &str) -> (Claim<'_>, Arc<Mutex<()>>) {
+    fn claim(&self, key: &str) -> (Claim<'_>, Arc<KeyMutex>) {
         let mutex = Arc::clone(self.lock_registry().entry(key.to_owned()).or_default());
         let claim = Claim {
             locker: self,
@@ -162,7 +208,7 @@ impl Locker {
         (claim, mutex)
     }
 
-    fn lock_registry(&self) -> StdMutexGuard<'_, HashMap<String, Arc<Mutex<()>>>> {
+    fn lock_registry(&self) -> StdMutexGuard<'_, HashMap<String, Arc<KeyMutex>>> {
         self.locks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -221,6 +267,44 @@ mod tests {
         drop(held);
 
         assert!(locker.lock_registry().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shared_value_reaches_the_callers_waiting_since_before_it_was_loaded() {
+        let locker = Locker::new();
+        let called = Instant::now();
+        let mut held = locker.lock("a").await;
+        let mut waiting = Box::pin(locker.lock("a"));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+                .await
+                .is_err()
+        );
+        held.share("ada".to_owned(), Instant::now());
+        drop(held);
+
+        let guard = waiting.await;
+
+        assert_eq!(guard.shared::<String>(called).as_deref(), Some("ada"));
+        assert_eq!(guard.shared::<u64>(called), None, "another type");
+        assert_eq!(
+            guard.shared::<String>(Instant::now()),
+            None,
+            "a call that came after the load"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shared_value_goes_with_the_lock() {
+        let locker = Locker::new();
+        let called = Instant::now();
+        let mut held = locker.lock("a").await;
+
+        held.share("ada".to_owned(), Instant::now());
+        drop(held);
+
+        assert_eq!(locker.lock("a").await.shared::<String>(called), None);
     }
 
     #[test]
