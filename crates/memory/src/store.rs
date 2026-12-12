@@ -1525,6 +1525,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_or_set_refreshes_at_the_threshold_of_its_options_over_the_stores() {
+        let clock = ManualClock::new();
+        let store = store(&clock, InMemoryCacheSettings::default());
+        let user = key(1);
+        let early = CacheOptions::with_ttl(secs(10)).with_refresh_threshold(0.5);
+        let get_or_set = |options: Option<CacheOptions>| {
+            store.get_or_set(
+                &user,
+                async || Ok::<_, Infallible>("new".to_owned()),
+                options,
+            )
+        };
+
+        store
+            .set(&user, "old".to_owned(), early.clone())
+            .await
+            .unwrap();
+        clock.advance(secs(5));
+
+        assert_eq!(
+            get_or_set(None).await.as_deref(),
+            Ok("old"),
+            "the store refreshes nothing"
+        );
+        assert_eq!(get_or_set(Some(early)).await.as_deref(), Ok("new"));
+    }
+
+    #[tokio::test]
     async fn get_or_set_serves_the_cached_value_while_another_caller_refreshes_it() {
         let clock = ManualClock::new();
         let store = store(

@@ -7,7 +7,7 @@ use std::{
 use crate::{
     cache::{CacheEntry, CacheError, CacheOptions, CacheValue, KeyPrefix},
     clock::Clock,
-    locker::Locker,
+    locker::{KeyGuard, Locker},
     metrics::METRICS,
     settings::CacheSettings,
 };
@@ -83,9 +83,15 @@ where
     E: Send,
 {
     let (settings, locker, clock) = (store.cache_settings(), store.locker(), store.clock());
+    let refresh_threshold = options
+        .as_ref()
+        .and_then(CacheOptions::refresh_threshold)
+        .or(settings.refresh_threshold);
     // Loads, records how long it took, and stores what it got, unless the key changed meanwhile:
-    // what it loaded may be from before that change, and storing it would undo the change.
-    let load_and_set = async move || {
+    // what it loaded may be from before that change, and storing it would undo the change. When
+    // the store can't keep it, it leaves it on the key's lock, if it holds that lock, for the
+    // callers waiting behind it.
+    let load_and_set = async move |guard: Option<&mut KeyGuard<'_>>| {
         let seen = locker.changes(key);
         let started = Instant::now();
         let loaded = load().await;
@@ -104,6 +110,10 @@ where
             // that isn't seen here lands after this write.
             if locker.changes(key) != seen {
                 _ = store.remove(key).await;
+            } else if stored.is_err()
+                && let Some(guard) = guard
+            {
+                guard.share(value.clone(), Instant::now());
             }
         }
 
@@ -118,14 +128,10 @@ where
         outcome
     };
     let needs_refresh = |entry: &CacheEntry<CV>| {
-        settings
-            .refresh_threshold
-            .is_some_and(|threshold| entry.is_refresh_due(clock.now(), threshold))
+        refresh_threshold.is_some_and(|threshold| entry.is_refresh_due(clock.now(), threshold))
     };
 
-    let first_read = read_entry().await;
-    let read_failed = first_read.is_err();
-    let due_entry = match first_read {
+    let due_entry = match read_entry().await {
         Ok(Some(entry)) if !needs_refresh(&entry) => return Ok(entry.value),
         Ok(Some(entry)) => Some(entry),
         _ => None,
@@ -147,7 +153,7 @@ where
                 return Ok(current.value);
             }
 
-            return match load_and_set().await {
+            return match load_and_set(None).await {
                 // The cached value only while the store still holds it: the load may have
                 // outlasted its TTL or the store's local TTL, or a write may have removed it.
                 Err(error) => match read_entry().await {
@@ -162,7 +168,10 @@ where
             };
         }
 
-        let guard = match settings.lock_timeout() {
+        // Taken after the read, which a hit returns before: a value loaded since is no older than
+        // what that read would have found.
+        let called = Instant::now();
+        let mut guard = match settings.lock_timeout() {
             Some(timeout) => match tokio::time::timeout(timeout, locker.lock(key)).await {
                 Ok(guard) => Some(guard),
                 Err(_) => {
@@ -175,13 +184,10 @@ where
             None => Some(locker.lock(key).await),
         };
 
-        // While the store fails this caller's read and its last write, what a caller loads under
-        // the lock never reaches the callers behind it: each would wait its turn only to load
-        // too. So this one lets them in and loads without the lock.
-        if read_failed && locker.writes_failing.load(Ordering::Relaxed) {
-            drop(guard);
-
-            return load_and_set().await;
+        // The caller this one waited behind may have loaded the value and left it here, as when
+        // the store couldn't keep it: taking it spares the store a read and the loader a call.
+        if let Some(value) = guard.as_ref().and_then(|guard| guard.shared::<CV>(called)) {
+            return Ok(value);
         }
 
         // Another caller may have stored the value while this one waited. On a value of another
@@ -189,7 +195,7 @@ where
         // stored over whatever is there.
         match read_entry().await {
             Ok(Some(entry)) => Ok(entry.value),
-            _ => load_and_set().await,
+            _ => load_and_set(guard.as_mut()).await,
         }
     })
     .await
@@ -288,7 +294,9 @@ pub trait CacheStore: crate::sealed::Sealed + Send + Sync {
     }
 
     /// Stores `value` under `key`, replacing what is there. `options` sets this write's TTL;
-    /// `None` uses the store's default TTL. Fails when the TTL is over 365 days.
+    /// `None` uses the store's default TTL, and their refresh threshold, which only `get_or_set`
+    /// reads, changes nothing here. Fails when the options are out of range, such as a TTL over
+    /// 365 days.
     ///
     /// ```
     /// use std::time::Duration;
@@ -337,9 +345,10 @@ pub trait CacheStore: crate::sealed::Sealed + Send + Sync {
     /// on this store or its clones while `load` runs, or a hybrid store hears of another node's
     /// change to it, the loaded value is returned but not stored, since it may be from before the
     /// change. A change on another node that this one hears of only after the write can still be
-    /// overwritten. With `refresh_threshold` set, a value past that
-    /// share of its TTL is loaded again by one caller, while the others get the cached value; if
-    /// that load fails, its caller gets the cached value as long as the store still holds it.
+    /// overwritten. With a refresh threshold, from `options` or else the store's
+    /// `refresh_threshold`, a value past that share of its TTL is loaded again by one caller,
+    /// while the others get the cached value; if that load fails, its caller gets the cached
+    /// value as long as the store still holds it.
     ///
     /// ```
     /// use std::time::Duration;
@@ -378,11 +387,11 @@ pub trait CacheStore: crate::sealed::Sealed + Send + Sync {
     ///
     /// A store call that fails inside it doesn't fail the call, since it returns the loader's
     /// error type: a failed read loads, and a failed store returns the loaded value without
-    /// caching it. While both fail, as when the server is down, nothing one caller loads reaches
-    /// the others, so callers of one key don't wait for each other: each runs `load`. Each
-    /// failure counts in `sisa.caching.errors`; the first of a run logs a warning, and the
-    /// success that ends it an info line. Options over the 365-day limit fail the store the same
-    /// way.
+    /// caching it. The callers that were already waiting for that load get the value too, so
+    /// while the server is down or refuses writes, one call per key at a time runs `load`, as
+    /// when it works; a call that comes after the load runs it again. Each failure counts in
+    /// `sisa.caching.errors`; the first of a run logs a warning, and the success that ends it an
+    /// info line. Options out of range, such as a TTL over 365 days, fail the store the same way.
     fn get_or_set<CV, F, Fut, E>(
         &self,
         key: &str,

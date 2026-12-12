@@ -62,6 +62,19 @@ pub fn check_duration(
     }
 }
 
+/// Fails when a refresh threshold, the store's or a call's, isn't strictly between 0 and 1.
+pub(crate) fn check_refresh_threshold(threshold: Option<f64>) -> Result<(), CacheError> {
+    match threshold {
+        Some(threshold) if !(threshold > 0.0 && threshold < 1.0) => {
+            Err(CacheError::invalid_settings(
+                "refresh_threshold",
+                format!("is {threshold}; it is a share of the TTL between 0 and 1, such as 0.8"),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Settings every store has. Each store's settings flatten them, so in a config file they sit
 /// beside the store's own: `{ "default_ttl_secs": 300, "max_entries": 10000 }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -110,17 +123,7 @@ impl CacheSettings {
             "use None to wait without a limit",
         )?;
 
-        match self.refresh_threshold {
-            Some(threshold) if !(threshold > 0.0 && threshold < 1.0) => {
-                Err(CacheError::invalid_settings(
-                    "refresh_threshold",
-                    format!(
-                        "is {threshold}; it is a share of the TTL between 0 and 1, such as 0.8"
-                    ),
-                ))
-            }
-            _ => Ok(()),
-        }
+        check_refresh_threshold(self.refresh_threshold)
     }
 
     /// `default_ttl_secs` as a `Duration`, or `None` when a write without a TTL never expires.
