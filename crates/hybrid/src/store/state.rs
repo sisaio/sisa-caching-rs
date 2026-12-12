@@ -157,6 +157,9 @@ pub(crate) struct State<C: Clock = SystemClock> {
     pub(crate) sequence: Arc<Sequence>,
     /// Whether the last invalidation couldn't be published, so a run of failures warns once.
     pub(crate) publishes_failing: AtomicBool,
+    /// Whether the last distributed read failed and a local copy answered it, so a run of them
+    /// warns once.
+    pub(crate) reads_failing: AtomicBool,
     /// Whether `shutdown` has started. A heartbeat holds it while it publishes, so none goes out
     /// after the stop message.
     pub(crate) stopped: tokio::sync::Mutex<bool>,
@@ -178,6 +181,7 @@ impl<C: Clock> State<C> {
             removing: Arc::default(),
             sequence: Arc::default(),
             publishes_failing: AtomicBool::new(false),
+            reads_failing: AtomicBool::new(false),
             stopped: tokio::sync::Mutex::new(false),
             shut_down: tokio::sync::SetOnce::new(),
         }
@@ -203,7 +207,17 @@ impl<C: Clock> State<C> {
 
     /// The key's local copy, when local reads are on and no prefix being removed covers it.
     pub(crate) async fn read<CV: CacheValue>(&self, key: &str) -> Option<CacheEntry<CV>> {
-        if !self.local_reads_enabled() || self.removing.covers(key) {
+        if !self.local_reads_enabled() {
+            return None;
+        }
+
+        self.local_copy(key).await
+    }
+
+    /// The key's local copy, even while local reads are off, unless a prefix being removed covers
+    /// it: for a read the distributed store failed.
+    pub(crate) async fn local_copy<CV: CacheValue>(&self, key: &str) -> Option<CacheEntry<CV>> {
+        if self.removing.covers(key) {
             return None;
         }
 
@@ -221,9 +235,27 @@ impl<C: Clock> State<C> {
         seen: u64,
         entry: CacheEntry<CV>,
     ) {
+        self.copy(key, seen, entry, true).await;
+    }
+
+    /// Keeps an entry the distributed store refused in the local layer, even while local reads
+    /// are off, unless the key was invalidated since `seen`. Only a read the distributed store
+    /// fails reads it then, and the clear when the backplane subscribes again drops it.
+    pub(crate) async fn keep<CV: CacheValue>(&self, key: &str, seen: u64, entry: CacheEntry<CV>) {
+        self.copy(key, seen, entry, false).await;
+    }
+
+    /// Copies `entry` into the local layer, as `promote` and `keep` say.
+    async fn copy<CV: CacheValue>(
+        &self,
+        key: &str,
+        seen: u64,
+        entry: CacheEntry<CV>,
+        only_with_local_reads: bool,
+    ) {
         let turn = self.turns.read().await;
 
-        if self.local_reads_enabled() && self.generation(key) == seen {
+        if (self.local_reads_enabled() || !only_with_local_reads) && self.generation(key) == seen {
             let replaced = self.local_store.replace_entry(key, entry);
 
             drop(turn);

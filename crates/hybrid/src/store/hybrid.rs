@@ -146,6 +146,9 @@ async fn publish<C: Clock>(
 /// Reads try the local layer, then the distributed one, and copy a distributed hit into the local
 /// layer with its original creation time and TTL. Writes and removals evict the local copy, update
 /// the distributed store, evict it again, and publish an invalidation so other nodes evict theirs.
+/// A write the distributed store refuses still keeps its entry in the local layer, and a read the
+/// distributed store fails gets the local copy, so while the distributed store is down or full the
+/// node serves what it holds; the clear when the backplane subscribes again drops those copies.
 /// Reading a local copy as another Rust type goes to the distributed store instead, so two types
 /// that fit the same JSON can both read it.
 ///
@@ -434,11 +437,35 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
                     // Taken before the distributed read, so an invalidation that comes in during it
                     // keeps the value out of the local layer.
                     let generation = self.state.generation(key);
-                    let entry = self
-                        .distributed_store
-                        .get_entry::<CV>(key)
-                        .await
-                        .map_err(HybridCacheError::distributed)?;
+                    let failing = &self.state.reads_failing;
+                    let entry = match self.distributed_store.get_entry::<CV>(key).await {
+                        Ok(entry) => {
+                            // A load first, so a read writes nothing while the store works.
+                            if failing.load(Ordering::Relaxed)
+                                && failing.swap(false, Ordering::Relaxed)
+                            {
+                                tracing::info!(store = %self.name(), "distributed reads work again");
+                            }
+
+                            entry
+                        }
+                        // A copy this node holds, such as one a refused write kept, answers while
+                        // the distributed store fails, even with local reads off. The failure
+                        // still counts, and a run of them warns once.
+                        Err(error) => {
+                            let Some(entry) = self.state.local_copy::<CV>(key).await else {
+                                return Err(HybridCacheError::distributed(error));
+                            };
+
+                            METRICS.failed(self.name(), "get");
+
+                            if !failing.swap(true, Ordering::Relaxed) {
+                                tracing::warn!(store = %self.name(), %error, "distributed reads are failing; serving this node's local copies, counting each failure, and logging again once one works");
+                            }
+
+                            return Ok(Some(entry));
+                        }
+                    };
 
                     // No copy while local reads are off, as when the store is stopped or its
                     // backplane is down: `promote` would only drop it. It checks again under its
@@ -461,12 +488,26 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
 
     #[tracing::instrument(name = "hybrid set", skip_all, fields(store = %self.name()), err(level = "debug"))]
     async fn set_entry<CV: CacheValue>(&self, key: &str, entry: CacheEntry<CV>) -> Result<()> {
-        let key = key.to_owned();
+        let (owned_key, kept) = (key.to_owned(), entry.clone());
+        let changes = self.state.locker.changes(key);
+        let written = self
+            .mutate(
+                Invalidation::Key(key.to_owned()),
+                async move |distributed| distributed.set_entry(&owned_key, entry).await,
+            )
+            .await;
 
-        self.mutate(Invalidation::Key(key.clone()), async move |distributed| {
-            distributed.set_entry(&key, entry).await
-        })
-        .await
+        // A write the distributed store refused, as when it is down or full, stays in the local
+        // layer, so this node serves it until the store is back, unless the key changed since.
+        if let Err(HybridCacheError::Distributed(_)) = &written {
+            let generation = self.state.generation(key);
+
+            if self.state.locker.changes(key) == changes {
+                self.state.keep(key, generation, kept).await;
+            }
+        }
+
+        written
     }
 
     #[tracing::instrument(name = "hybrid remove", skip_all, fields(store = %self.name()), err(level = "debug"))]

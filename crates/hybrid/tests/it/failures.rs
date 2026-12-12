@@ -106,7 +106,7 @@ impl CacheStore for LostReplies {
 }
 
 #[tokio::test]
-async fn a_failed_write_still_evicts_on_every_node() {
+async fn a_failed_write_still_evicts_on_every_other_node_and_its_own_keeps_what_it_wrote() {
     let redis = Redis::start().await;
 
     for write in WRITES {
@@ -124,8 +124,8 @@ async fn a_failed_write_still_evicts_on_every_node() {
         );
         // A prefix's copies are removed on the blocking pool, after the call returns.
         eventually(
-            &format!("{write:?}: the writer drops its copy"),
-            async || local_value(&writer, &key(1)).await.is_none(),
+            &format!("{write:?}: the writer keeps only what it wrote"),
+            async || local_value(&writer, &key(1)).await.as_deref() == write.result(),
         )
         .await;
         eventually(

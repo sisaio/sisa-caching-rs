@@ -57,7 +57,7 @@ API docs on docs.rs come with examples.
 - **Entry**: a `CacheEntry`, the value with its creation time and TTL. Copying an entry between
   stores keeps its deadline.
 - **Settings**: a default TTL (`default_ttl_secs`), when to refresh a value ahead of expiry
-  (`refresh_threshold`), and how long `get_or_set` waits for another caller's load
+  (`refresh_threshold`, which a call's `CacheOptions` can set for itself), and how long `get_or_set` waits for another caller's load
   (`lock_timeout_ms`), at the top level of each store's settings. The memory store adds an entry
   limit (`max_entries`), and a hybrid store how long a node keeps a local copy
   (`local.ttl_secs`), which can't be turned off.
