@@ -1,6 +1,6 @@
 # ADR-0008: A hybrid node keeps what the distributed store refuses, and `get_or_set` hands a load to its waiters
 
-- Status: **Proposed**
+- Status: **Accepted**
 - Date: 2026-12-12
 - Deciders: Sang Au
 

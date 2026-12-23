@@ -20,4 +20,4 @@ Don't re-propose an accepted decision without new evidence.
 | [0005](0005-reads-stay-on-the-primary.md) | Reads stay on the Redis primary, never a replica | Accepted |
 | [0006](0006-each-store-starts-its-own-worker.md) | Each store starts its own worker, once; building a store is all the setup | Accepted |
 | [0007](0007-one-backplane-with-no-trait.md) | One backplane, `RedisBackplane`, with no trait for others | Accepted |
-| [0008](0008-a-node-keeps-what-the-distributed-store-refuses.md) | A hybrid node keeps what the distributed store refuses, and `get_or_set` hands a load to its waiters | Proposed |
+| [0008](0008-a-node-keeps-what-the-distributed-store-refuses.md) | A hybrid node keeps what the distributed store refuses, and `get_or_set` hands a load to its waiters | Accepted |

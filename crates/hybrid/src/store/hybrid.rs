@@ -489,7 +489,11 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
     #[tracing::instrument(name = "hybrid set", skip_all, fields(store = %self.name()), err(level = "debug"))]
     async fn set_entry<CV: CacheValue>(&self, key: &str, entry: CacheEntry<CV>) -> Result<()> {
         let (owned_key, kept) = (key.to_owned(), entry.clone());
-        let changes = self.state.locker.changes(key);
+
+        // Counted first, so a `get_or_set` loading this key doesn't store over it.
+        self.state.locker.changed(key);
+
+        let watch = self.state.locker.watch(key);
         let written = self
             .mutate(
                 Invalidation::Key(key.to_owned()),
@@ -502,7 +506,7 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
         if let Err(HybridCacheError::Distributed(_)) = &written {
             let generation = self.state.generation(key);
 
-            if self.state.locker.changes(key) == changes {
+            if !watch.changed() {
                 self.state.keep(key, generation, kept).await;
             }
         }
@@ -526,7 +530,7 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
     async fn remove_prefix(&self, prefix: &str) -> Result<usize> {
         let prefix = KeyPrefix::new(prefix)?;
 
-        self.state.locker.changed_all();
+        self.state.locker.changed_prefix(&prefix);
         self.mutate(
             Invalidation::Prefix(prefix.clone()),
             async move |distributed| distributed.remove_prefix(prefix.as_str()).await,

@@ -5,12 +5,14 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
+
+use crate::cache::KeyPrefix;
 
 /// A value a lock holder loaded but couldn't store, kept for the callers waiting behind it, and
 /// when it was loaded.
@@ -32,6 +34,14 @@ impl std::fmt::Debug for Shared {
 /// One key's mutex, which holds what its last holder shared.
 type KeyMutex = Mutex<Option<Shared>>;
 
+/// What the map keeps for one key while anyone claims it.
+#[derive(Clone, Debug, Default)]
+struct KeyLock {
+    mutex: Arc<KeyMutex>,
+    /// How many times the key changed since it was first claimed.
+    changes: Arc<AtomicU64>,
+}
+
 /// A share of one key's mutex. The last share to go removes the mutex from the map.
 struct Claim<'a> {
     locker: &'a Locker,
@@ -51,7 +61,10 @@ impl Drop for Claim<'_> {
         let mut locks = self.locker.lock_registry();
         let mutex = self.mutex.take();
         let removed = if mutex.is_some_and(|mutex| Arc::strong_count(&mutex) == 2) {
-            locks.remove(&self.key)
+            let removed = locks.remove(&self.key);
+
+            self.locker.claimed.store(locks.len(), Ordering::SeqCst);
+            removed
         } else {
             None
         };
@@ -59,6 +72,38 @@ impl Drop for Claim<'_> {
         // A shared value goes with the mutex, and is freed once the map is unlocked.
         drop(locks);
         drop(removed);
+    }
+}
+
+/// Tells whether one key changed since [`Locker::watch`].
+#[must_use]
+pub struct Watch<'a> {
+    /// Keeps the key in the map, where its changes are counted.
+    claim: Claim<'a>,
+    changes: Arc<AtomicU64>,
+    seen: u64,
+}
+
+impl Watch<'_> {
+    /// Whether the key changed since the watch began, apart from the writes it expects.
+    pub fn changed(&self) -> bool {
+        self.changes.load(Ordering::SeqCst) != self.seen
+    }
+
+    /// Expects the one change that the watcher's own `set_entry` is about to count, as every store's
+    /// does before it writes, even when the write then fails.
+    pub fn expect_write(&mut self) {
+        self.seen += 1;
+    }
+}
+
+// Shows the key watched, as the guard does.
+impl std::fmt::Debug for Watch<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Watch")
+            .field("key", &self.claim.key)
+            .finish_non_exhaustive()
     }
 }
 
@@ -114,31 +159,17 @@ impl std::fmt::Debug for KeyGuard<'_> {
 /// It also keeps whether the store's last read and last write inside `get_or_set` failed, so a
 /// run of failures logs once.
 ///
-/// And it counts the changes to each slot of keys (a `set`, a removal, or another node's
-/// invalidation), so `get_or_set` can tell that a key changed while it loaded and not store what
-/// it loaded over the change. Keys share 64 slots, so a change to one key also stops a load of
-/// another now and then, which only costs that load its write.
-#[derive(Debug)]
+/// And it counts the changes to each key somebody claims (a write, a removal, or another node's
+/// invalidation), so `get_or_set` can tell through [`Watch`] that its key changed while it loaded
+/// and not store what it loaded over the change. A change to a key nobody claims counts nowhere,
+/// so while nothing loads it costs one atomic read.
+#[derive(Debug, Default)]
 pub struct Locker {
-    locks: StdMutex<HashMap<String, Arc<KeyMutex>>>,
+    locks: StdMutex<HashMap<String, KeyLock>>,
+    /// How many keys `locks` holds, so a change can tell without locking it that nobody loads.
+    claimed: AtomicUsize,
     pub(crate) reads_failing: AtomicBool,
     pub(crate) writes_failing: AtomicBool,
-    changes: [AtomicU64; CHANGE_SLOTS],
-}
-
-/// How many counters [`Locker::changes`] spreads the keys over.
-const CHANGE_SLOTS: usize = 64;
-
-// Arrays of over 32 items have no `Default`.
-impl Default for Locker {
-    fn default() -> Self {
-        Self {
-            locks: StdMutex::default(),
-            reads_failing: AtomicBool::default(),
-            writes_failing: AtomicBool::default(),
-            changes: std::array::from_fn(|_| AtomicU64::default()),
-        }
-    }
 }
 
 impl Locker {
@@ -147,42 +178,59 @@ impl Locker {
         Self::default()
     }
 
-    /// How many times `key`'s slot has changed: read before a load and again after it.
-    pub fn changes(&self, key: &str) -> u64 {
-        self.slot(key).load(Ordering::SeqCst)
+    /// Watches `key` for changes until the returned watch is dropped.
+    pub fn watch(&self, key: &str) -> Watch<'_> {
+        let (claim, KeyLock { changes, .. }) = self.claim(key);
+        let seen = changes.load(Ordering::SeqCst);
+
+        Watch {
+            claim,
+            changes,
+            seen,
+        }
     }
 
     /// Counts a change to `key`. A store calls it before it writes or removes the key, so a load
     /// that checks after its own write either sees the change or is overwritten by it.
     pub fn changed(&self, key: &str) {
-        self.slot(key).fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Counts a change to every key, for a removal by prefix, a clear, or a lost invalidation.
-    pub fn changed_all(&self) {
-        for slot in &self.changes {
-            slot.fetch_add(1, Ordering::SeqCst);
+        if self.unused() {
+            return;
+        }
+        if let Some(lock) = self.lock_registry().get(key) {
+            lock.changes.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    /// FxHash's step, as in rustc-hash 1, and as the memory store picks its maps: a keyed hash
-    /// costs every `set` and removal about 9 ns more, and a key chosen to share a slot only
-    /// costs a load its write.
-    fn slot(&self, key: &str) -> &AtomicU64 {
-        let hash = key.as_bytes().chunks(8).fold(0_u64, |hash, chunk| {
-            let mut word = [0; 8];
+    /// Counts a change to every key under `prefix`.
+    pub fn changed_prefix(&self, prefix: &KeyPrefix) {
+        self.changed_where(|key| prefix.matches(key));
+    }
 
-            word[..chunk.len()].copy_from_slice(chunk);
-            (hash.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x517c_c1b7_2722_0a95)
-        });
+    /// Counts a change to every key, for a clear or a lost invalidation.
+    pub fn changed_all(&self) {
+        self.changed_where(|_| true);
+    }
 
-        // The multiply mixes the high bits best, so they pick the slot.
-        &self.changes[((u128::from(hash) * CHANGE_SLOTS as u128) >> 64) as usize]
+    fn changed_where(&self, covers: impl Fn(&str) -> bool) {
+        if self.unused() {
+            return;
+        }
+        for (key, lock) in self.lock_registry().iter() {
+            if covers(key) {
+                lock.changes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Whether no key is claimed, so a change to any has nobody to tell. A change that misses a
+    /// claim made at the same moment came before the load that claim is for.
+    fn unused(&self) -> bool {
+        self.claimed.load(Ordering::SeqCst) == 0
     }
 
     /// Waits for, then holds, the lock for `key` until the guard is dropped.
     pub async fn lock(&self, key: &str) -> KeyGuard<'_> {
-        let (claim, mutex) = self.claim(key);
+        let (claim, KeyLock { mutex, .. }) = self.claim(key);
         let guard = mutex.lock_owned().await;
 
         KeyGuard { guard, claim }
@@ -190,25 +238,31 @@ impl Locker {
 
     /// Takes the lock for `key` only if it is free right now.
     pub fn try_lock(&self, key: &str) -> Option<KeyGuard<'_>> {
-        let (claim, mutex) = self.claim(key);
+        let (claim, KeyLock { mutex, .. }) = self.claim(key);
         let guard = mutex.try_lock_owned().ok()?;
 
         Some(KeyGuard { guard, claim })
     }
 
-    /// A share of `key`'s mutex, and the mutex to lock.
-    fn claim(&self, key: &str) -> (Claim<'_>, Arc<KeyMutex>) {
-        let mutex = Arc::clone(self.lock_registry().entry(key.to_owned()).or_default());
+    /// A share of `key`'s mutex, and what the map keeps for the key.
+    fn claim(&self, key: &str) -> (Claim<'_>, KeyLock) {
+        let lock = {
+            let mut locks = self.lock_registry();
+            let lock = locks.entry(key.to_owned()).or_default().clone();
+
+            self.claimed.store(locks.len(), Ordering::SeqCst);
+            lock
+        };
         let claim = Claim {
             locker: self,
             key: key.to_owned(),
-            mutex: Some(Arc::clone(&mutex)),
+            mutex: Some(Arc::clone(&lock.mutex)),
         };
 
-        (claim, mutex)
+        (claim, lock)
     }
 
-    fn lock_registry(&self) -> StdMutexGuard<'_, HashMap<String, Arc<KeyMutex>>> {
+    fn lock_registry(&self) -> StdMutexGuard<'_, HashMap<String, KeyLock>> {
         self.locks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -305,6 +359,47 @@ mod tests {
         drop(held);
 
         assert_eq!(locker.lock("a").await.shared::<String>(called), None);
+    }
+
+    #[tokio::test]
+    async fn a_watch_sees_changes_to_its_own_key_only() {
+        let locker = Locker::new();
+        let prefix = |name: &str| KeyPrefix::new(name).unwrap();
+
+        for change in ["key", "prefix", "all"] {
+            let watch = locker.watch("user:42");
+
+            for id in 0..1_000 {
+                locker.changed(&format!("order:{id}"));
+            }
+            locker.changed_prefix(&prefix("order"));
+            locker.changed_prefix(&prefix("user:42"));
+            assert!(!watch.changed(), "{change}: other keys changed");
+
+            match change {
+                "key" => locker.changed("user:42"),
+                "prefix" => locker.changed_prefix(&prefix("user")),
+                _ => locker.changed_all(),
+            }
+            assert!(watch.changed(), "{change}");
+            assert!(!locker.watch("user:42").changed(), "{change}: a later one");
+        }
+
+        assert!(locker.lock_registry().is_empty());
+        assert!(locker.unused());
+    }
+
+    #[tokio::test]
+    async fn a_watch_expects_its_own_write_and_no_other() {
+        let locker = Locker::new();
+        let mut watch = locker.watch("a");
+
+        watch.expect_write();
+        locker.changed("a");
+        assert!(!watch.changed());
+
+        locker.changed("a");
+        assert!(watch.changed());
     }
 
     #[test]

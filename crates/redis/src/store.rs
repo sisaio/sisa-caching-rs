@@ -311,6 +311,9 @@ where
         key: &str,
         entry: CacheEntry<CV>,
     ) -> crate::error::Result<()> {
+        // Counted first, so a `get_or_set` loading this key doesn't store over it.
+        self.locker.changed(key);
+
         let redis_key = self.name.format_key(key);
         let encoded_value = serde_json::to_vec(&entry.value)?;
         let created_at = entry
@@ -374,9 +377,10 @@ where
 
     #[tracing::instrument(level = "debug", name = "redis remove_prefix", skip_all, fields(store = %self.name, %prefix), err(level = "debug"))]
     async fn remove_prefix(&self, prefix: &str) -> crate::error::Result<usize> {
-        KeyPrefix::validate(prefix)?;
-        self.locker.changed_all();
-        self.unlink(Some(prefix)).await
+        let prefix = KeyPrefix::new(prefix)?;
+
+        self.locker.changed_prefix(&prefix);
+        self.unlink(Some(prefix.as_str())).await
     }
 
     #[tracing::instrument(level = "debug", name = "redis clear", skip_all, fields(store = %self.name), err(level = "debug"))]
