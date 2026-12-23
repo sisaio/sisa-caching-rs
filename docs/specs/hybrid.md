@@ -81,10 +81,11 @@ row about local copies, invalidations and heartbeats there is this crate's.
 
 On top of [what `get_or_set` logs and doesn't return](core.md#errors), the hybrid store logs
 these as warnings, because the caller still gets a correct answer:
-- a publish failed after three tries, logged at the first failure of a run and counted each
+- a publish failed after three tries, logged at the first failure of a run, once a minute at most,
+  and counted each time;
+- a distributed read failed and the local copy answered it, logged at the first of a run, once a
+  minute at most, with `distributed reads work again` at info once one works, and counted each
   time;
-- a distributed read failed and the local copy answered it, logged at the first of a run, with
-  `distributed reads work again` at info once one works, and counted each time;
 - the backplane subscription was lost or couldn't be made;
 - a backplane message couldn't be read, or an invalidation went missing, which clears the local
   layer.

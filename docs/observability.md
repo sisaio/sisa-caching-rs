@@ -84,8 +84,7 @@ recoveries, and a worker's panic logs an error.
 loaded value over it, and a loaded value it couldn't store. The first failure of a run logs a
 warning with the store, the `operation` (`get` or `set`) and the error, and the next success of
 that operation logs `store calls work again` at info. So an outage logs two lines per store and
-operation, however many calls fail, while `sisa.caching.errors` counts each failure. A failure
-that comes and goes, such as one key holding data that no longer decodes, logs a pair each time.
+operation, however many calls fail, while `sisa.caching.errors` counts each failure.
 
 A hybrid store does the same for the distributed reads it answers from its local copy because
 they failed: the first of a run logs a warning with the store and the error, and the next read
@@ -95,6 +94,11 @@ the distributed store answers logs `distributed reads work again` at info, while
 It does the same for the invalidations it can't publish: the first of a run logs a
 warning with the store, the `kind` and the error, and the next one it publishes logs `invalidations
 are published again` at info, while `sisa.caching.publish.failures` counts each failure.
+
+Each of these warnings comes once a minute at most, per store and operation. So a failure that comes
+and goes, such as one shard of a cluster down, logs one pair a minute, and an outage that starts
+within a minute of the last warning logs only once that minute is over, if it still goes on. The
+counters show both at once.
 
 The other warnings fire every time: a loaded value that `get_or_set` couldn't remove after its key
 changed during the write, which may leave an older value until it expires, a refresh whose load

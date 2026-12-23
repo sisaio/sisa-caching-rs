@@ -5,14 +5,14 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::cache::KeyPrefix;
+use crate::{cache::KeyPrefix, failure_log::FailureLog};
 
 /// A value a lock holder loaded but couldn't store, kept for the callers waiting behind it, and
 /// when it was loaded.
@@ -156,8 +156,7 @@ impl std::fmt::Debug for KeyGuard<'_> {
 /// A holder can leave what it loaded for the callers waiting behind it, through
 /// [`KeyGuard::share`], so they don't load it again when the store couldn't keep it.
 ///
-/// It also keeps whether the store's last read and last write inside `get_or_set` failed, so a
-/// run of failures logs once.
+/// It also keeps which of the store's failed reads and writes inside `get_or_set` to log.
 ///
 /// And it counts the changes to each key somebody claims (a write, a removal, or another node's
 /// invalidation), so `get_or_set` can tell through [`Watch`] that its key changed while it loaded
@@ -168,8 +167,8 @@ pub struct Locker {
     locks: StdMutex<HashMap<String, KeyLock>>,
     /// How many keys `locks` holds, so a change can tell without locking it that nobody loads.
     claimed: AtomicUsize,
-    pub(crate) reads_failing: AtomicBool,
-    pub(crate) writes_failing: AtomicBool,
+    pub(crate) failed_reads: FailureLog,
+    pub(crate) failed_writes: FailureLog,
 }
 
 impl Locker {
