@@ -64,10 +64,10 @@ sequenceDiagram
 ```
 
 Every `set(key, value)` above stores only if the key didn't change while `load()` ran: a `set`,
-`remove`, `remove_prefix` or `clear` on this store or its clones, or an invalidation a hybrid store
-heard from another node. A changed key gets the loaded value back but nothing stored, since the
-value may be from before the change; a change that comes during the write makes the caller remove
-what it wrote.
+`set_entry`, `remove`, `remove_prefix` or `clear` on this store or its clones, or an invalidation a
+hybrid store heard from another node. A changed key gets the loaded value back but nothing stored,
+since the value may be from before the change; a change that comes during the write makes the caller
+remove what it wrote, unless the call is dropped first or the removal fails, which logs a warning.
 
 If the lock wait times out, the caller loads without the lock and logs a warning. If the second
 read fails, for example because a value of another type is there, the loaded value is stored over
@@ -223,7 +223,7 @@ sequenceDiagram
 
 A `set` or `set_entry` that Redis refused keeps its entry in node A's local layer, so node A
 serves it until Redis is back ([ADR-0008](adr/0008-a-node-keeps-what-the-distributed-store-refuses.md)).
-The entry is kept only if no `set` or removal of the key on node A, and no invalidation of it from
+The entry is kept only if no write or removal of the key on node A, and no invalidation of it from
 another node, came after the write started. Removals keep nothing.
 
 If every publish try fails, the write has already returned the Redis result. The failure is

@@ -40,14 +40,12 @@ fn record_outcome<S, T>(
     }
 }
 
-/// What `set` writes, with `options` checked and the store's default TTL, without counting a
-/// change: `get_or_set` writes through it too.
-async fn write<S, CV>(
+/// The entry a write of `value` stores, with `options` checked and the store's default TTL.
+fn entry<S, CV>(
     store: &S,
-    key: &str,
     value: CV,
     options: Option<CacheOptions>,
-) -> Result<(), S::Error>
+) -> Result<CacheEntry<CV>, CacheError>
 where
     S: CacheStore + ?Sized,
     CV: CacheValue,
@@ -58,9 +56,7 @@ where
 
     let ttl = options.ttl().or(store.cache_settings().default_ttl());
 
-    store
-        .set_entry(key, CacheEntry::new(value, store.clock().now(), ttl))
-        .await
+    Ok(CacheEntry::new(value, store.clock().now(), ttl))
 }
 
 /// The body of `get_or_set`, under the store's own locks and clock.
@@ -92,28 +88,37 @@ where
     // the store can't keep it, it leaves it on the key's lock, if it holds that lock, for the
     // callers waiting behind it.
     let load_and_set = async move |guard: Option<&mut KeyGuard<'_>>| {
-        let seen = locker.changes(key);
+        let mut watch = locker.watch(key);
         let started = Instant::now();
         let loaded = load().await;
+        let finished = Instant::now();
 
-        METRICS.loaded(store.name(), started.elapsed(), loaded.is_ok());
+        METRICS.loaded(store.name(), finished - started, loaded.is_ok());
 
         if let Ok(value) = &loaded
-            && locker.changes(key) == seen
+            && !watch.changed()
         {
-            let stored = write(store, key, value.clone(), options).await;
+            let stored = match entry(store, value.clone(), options) {
+                Ok(entry) => {
+                    watch.expect_write();
+                    store.set_entry(key, entry).await
+                }
+                Err(error) => Err(error.into()),
+            };
 
             record_outcome(store, "set", &locker.writes_failing, &stored);
 
             // A change that came between the check and the write: its write or removal may have
             // landed first, so this one goes again. The change counts before it lands, so one
             // that isn't seen here lands after this write.
-            if locker.changes(key) != seen {
-                _ = store.remove(key).await;
+            if watch.changed() {
+                if let Err(error) = store.remove(key).await {
+                    tracing::warn!(store = %store.name(), %error, "could not remove a loaded value written while its key changed; it may be older than the change, and stays until it expires");
+                }
             } else if stored.is_err()
                 && let Some(guard) = guard
             {
-                guard.share(value.clone(), Instant::now());
+                guard.share(value.clone(), finished);
             }
         }
 
@@ -321,17 +326,17 @@ pub trait CacheStore: crate::sealed::Sealed + Send + Sync {
         options: impl Into<Option<CacheOptions>> + Send,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async move {
-            // Counted first, so a `get_or_set` loading this key doesn't store over it.
-            self.locker().changed(key);
+            let entry = entry(self, value, options.into())?;
 
-            write(self, key, value, options.into()).await
+            self.set_entry(key, entry).await
         }
     }
 
     /// Stores `entry` as it is: its creation time and TTL are kept, and it expires when the entry
     /// does, not after this store's default TTL. A store may hold it for less, as a hybrid store's
     /// local layer does for `local.ttl_secs`. `get_entry` from one store and `set_entry` into
-    /// another copies an entry without changing it.
+    /// another copies an entry without changing it. As with `set`, a `get_or_set` loading the key
+    /// meanwhile doesn't store over it.
     fn set_entry<CV: CacheValue>(
         &self,
         key: &str,
@@ -344,11 +349,13 @@ pub trait CacheStore: crate::sealed::Sealed + Send + Sync {
     /// stores, such as those in other processes, load on their own. When the key is set or removed
     /// on this store or its clones while `load` runs, or a hybrid store hears of another node's
     /// change to it, the loaded value is returned but not stored, since it may be from before the
-    /// change. A change on another node that this one hears of only after the write can still be
-    /// overwritten. With a refresh threshold, from `options` or else the store's
-    /// `refresh_threshold`, a value past that share of its TTL is loaded again by one caller,
-    /// while the others get the cached value; if that load fails, its caller gets the cached
-    /// value as long as the store still holds it.
+    /// change. A change that lands while the loaded value is being written makes the call remove
+    /// that value again; when the call is dropped before it can, as on the caller's timeout, or the
+    /// removal fails, the loaded value stays until it expires. A change on another node that this
+    /// one hears of only after the write can still be overwritten. With a refresh threshold, from
+    /// `options` or else the store's `refresh_threshold`, a value past that share of its TTL is
+    /// loaded again by one caller, while the others get the cached value; if that load fails, its
+    /// caller gets the cached value as long as the store still holds it.
     ///
     /// ```
     /// use std::time::Duration;

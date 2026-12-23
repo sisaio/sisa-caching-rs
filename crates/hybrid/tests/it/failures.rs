@@ -2,6 +2,7 @@
 //! them, since the distributed store may have applied them anyway.
 
 use std::{
+    convert::Infallible,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -9,16 +10,18 @@ use std::{
     time::Duration,
 };
 
+use futures_util::FutureExt;
+
 use crate::common::{WRITES, Write, backplane, fast_retries, key, local_value, memory, start};
 use sisa_caching_core::{
     cache::{CacheEntry, CacheError, CacheStore, CacheValue, KeyPrefix},
-    clock::SystemClock,
+    clock::{Clock, SystemClock},
     locker::Locker,
     settings::CacheSettings,
 };
 use sisa_caching_hybrid::{error::HybridCacheError, store::HybridCacheStore};
 use sisa_caching_memory::store::InMemoryCacheStore;
-use sisa_caching_testing::{Redis, eventually};
+use sisa_caching_testing::{Logs, Redis, eventually};
 use tokio::sync::Semaphore;
 
 /// A started node over `distributed` whose heartbeats are a minute apart. A write that isn't
@@ -144,6 +147,8 @@ struct Gate {
     after: AtomicBool,
     /// Panic after writing.
     panic: AtomicBool,
+    /// Fail instead of writing.
+    refuse: AtomicBool,
     started: Semaphore,
     written: Semaphore,
     release: Semaphore,
@@ -156,6 +161,7 @@ impl Default for Gate {
             before: AtomicBool::new(false),
             after: AtomicBool::new(false),
             panic: AtomicBool::new(false),
+            refuse: AtomicBool::new(false),
             started: Semaphore::new(0),
             written: Semaphore::new(0),
             release: Semaphore::new(0),
@@ -167,6 +173,8 @@ impl Default for Gate {
 /// its distributed store alive itself.
 struct GatedStore {
     inner: InMemoryCacheStore,
+    /// Counts each change before the gate, as the real stores count theirs first.
+    locker: Locker,
     gate: Arc<Gate>,
 }
 
@@ -179,6 +187,10 @@ impl GatedStore {
 
         if self.gate.before.load(Ordering::SeqCst) {
             self.gate.release.acquire().await.unwrap().forget();
+        }
+
+        if self.gate.refuse.load(Ordering::SeqCst) {
+            return Err(CacheError::InvalidKey("refused".to_owned()));
         }
 
         let result = write.await;
@@ -214,7 +226,7 @@ impl CacheStore for GatedStore {
     }
 
     fn locker(&self) -> &Locker {
-        self.inner.locker()
+        &self.locker
     }
 
     fn clock(&self) -> &SystemClock {
@@ -233,18 +245,22 @@ impl CacheStore for GatedStore {
         key: &str,
         entry: CacheEntry<CV>,
     ) -> Result<(), CacheError> {
+        self.locker.changed(key);
         self.write(self.inner.set_entry(key, entry)).await
     }
 
     async fn remove(&self, key: &str) -> Result<bool, CacheError> {
+        self.locker.changed(key);
         self.write(self.inner.remove(key)).await
     }
 
     async fn remove_prefix(&self, prefix: &str) -> Result<usize, CacheError> {
+        self.locker.changed_all();
         self.write(self.inner.remove_prefix(prefix)).await
     }
 
     async fn clear(&self) -> Result<(), CacheError> {
+        self.locker.changed_all();
         self.write(self.inner.clear()).await
     }
 }
@@ -261,6 +277,7 @@ async fn writer_and_reader(gate: &Arc<Gate>, redis: &Redis) -> (GatedNode, Reade
 
     let distributed = GatedStore {
         inner: shared.clone(),
+        locker: Locker::new(),
         gate: gate.clone(),
     };
     let writer = node(distributed, redis).await;
@@ -427,5 +444,119 @@ async fn a_write_that_panics_returns_an_error_and_still_reaches_other_nodes() {
     assert_eq!(
         writer.get::<String>(&key(1)).await.unwrap().as_deref(),
         Some("new")
+    );
+}
+
+fn gated(gate: &Arc<Gate>) -> Arc<GatedStore> {
+    Arc::new(GatedStore {
+        inner: memory("users"),
+        locker: Locker::new(),
+        gate: Arc::clone(gate),
+    })
+}
+
+fn load(
+    store: &Arc<GatedStore>,
+    value: &'static str,
+) -> impl Future<Output = String> + Send + 'static {
+    let store = Arc::clone(store);
+
+    async move {
+        store
+            .get_or_set(
+                &key(1),
+                async || Ok::<_, Infallible>(value.to_owned()),
+                None,
+            )
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_load_removes_what_it_wrote_when_the_key_changed_during_the_write() {
+    for removal_fails in [false, true] {
+        let logs = Logs::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+        let gate = Arc::new(Gate::default());
+        let store = gated(&gate);
+
+        gate.after.store(true, Ordering::SeqCst);
+
+        let loading = tokio::spawn(load(&store, "loaded"));
+
+        // The loaded value is written, then the key's change is counted: the change's own write
+        // may have landed before it.
+        reached(&gate.written).await;
+        store.locker().changed(&key(1));
+        gate.after.store(false, Ordering::SeqCst);
+        gate.refuse.store(removal_fails, Ordering::SeqCst);
+        gate.release.add_permits(1);
+
+        assert_eq!(loading.await.unwrap(), "loaded");
+        assert_eq!(
+            store.get::<String>(&key(1)).await.unwrap().is_some(),
+            removal_fails
+        );
+        assert_eq!(
+            logs.lines()
+                .iter()
+                .filter(|line| line.contains("could not remove a loaded value"))
+                .count(),
+            usize::from(removal_fails)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_call_made_after_a_load_ended_does_not_take_its_value() {
+    let gate = Arc::new(Gate::default());
+    let store = gated(&gate);
+
+    gate.before.store(true, Ordering::SeqCst);
+
+    let first = tokio::spawn(load(&store, "before"));
+
+    // The first load is over and its write is on its way, to be refused.
+    reached(&gate.started).await;
+
+    let mut second = Box::pin(load(&store, "after"));
+
+    assert!((&mut second).now_or_never().is_none(), "it waits its turn");
+    gate.before.store(false, Ordering::SeqCst);
+    gate.refuse.store(true, Ordering::SeqCst);
+    gate.release.add_permits(1);
+
+    assert_eq!(first.await.unwrap(), "before");
+    assert_eq!(second.await, "after");
+}
+
+#[tokio::test]
+async fn a_refused_write_is_not_kept_over_a_later_one() {
+    let redis = Redis::start().await;
+    let gate = Arc::new(Gate::default());
+    let (writer, _reader) = writer_and_reader(&gate, &redis).await;
+
+    gate.before.store(true, Ordering::SeqCst);
+
+    let refused = tokio::spawn({
+        let writer = writer.clone();
+
+        async move { writer.set(&key(1), "refused".to_owned(), None).await }
+    });
+
+    reached(&gate.started).await;
+    gate.before.store(false, Ordering::SeqCst);
+
+    let later = CacheEntry::new("later".to_owned(), writer.clock().now(), None);
+
+    writer.set_entry(&key(1), later).await.unwrap();
+    gate.refuse.store(true, Ordering::SeqCst);
+    gate.release.add_permits(1);
+
+    assert!(refused.await.unwrap().is_err());
+    assert_eq!(
+        writer.get::<String>(&key(1)).await.unwrap().as_deref(),
+        Some("later")
     );
 }

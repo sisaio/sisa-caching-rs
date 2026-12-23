@@ -96,14 +96,15 @@ It does the same for the invalidations it can't publish: the first of a run logs
 warning with the store, the `kind` and the error, and the next one it publishes logs `invalidations
 are published again` at info, while `sisa.caching.publish.failures` counts each failure.
 
-The other warnings fire every time: a refresh whose load failed while the cached value was still
-live, which serves that value, a lock wait that timed out, a backplane subscription lost or failing,
-a backplane message that couldn't be read, and a local layer cleared because an invalidation went
-missing or a node's heartbeats stopped. When a
-node stops without calling `shutdown`, every other node logs that clear `heartbeat_timeout_ms`
-later, so such a rolling deploy logs it once for each node it replaces. The backplane worker also
-logs at info when it subscribes. Each store's worker logs starting and stopping at info, and a panic
-at error, with the worker's name in `worker` and the store's in `store`.
+The other warnings fire every time: a loaded value that `get_or_set` couldn't remove after its key
+changed during the write, which may leave an older value until it expires, a refresh whose load
+failed while the cached value was still live, which serves that value, a lock wait that timed out, a
+backplane subscription lost or failing, a backplane message that couldn't be read, and a local layer
+cleared because an invalidation went missing or a node's heartbeats stopped. When a node stops
+without calling `shutdown`, every other node logs that clear `heartbeat_timeout_ms` later, so such a
+rolling deploy logs it once for each node it replaces. The backplane worker also logs at info when
+it subscribes. Each store's worker logs starting and stopping at info, and a panic at error, with
+the worker's name in `worker` and the store's in `store`.
 
 `shutdown` logs `told the other nodes this one is stopping` at info once its stop message is out.
 It warns instead when that message can't be published, so the other nodes clear once its

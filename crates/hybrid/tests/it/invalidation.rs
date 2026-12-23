@@ -81,7 +81,7 @@ async fn a_load_does_not_store_over_a_write_another_node_made_while_it_ran() {
         let distributed = memory("users");
         let writer = node(&distributed, &redis).await;
         let reader = node(&distributed, &redis).await;
-        let seen = reader.locker().changes(&key(1));
+        let heard = reader.locker().watch(&key(1));
         let (started, start) = tokio::sync::oneshot::channel();
         let (finish, finished) = tokio::sync::oneshot::channel::<()>();
         let load = async move || {
@@ -101,7 +101,7 @@ async fn a_load_does_not_store_over_a_write_another_node_made_while_it_ran() {
         write.run(&writer).await.unwrap();
         eventually(
             &format!("{write:?}: the reader hears of the write"),
-            async || reader.locker().changes(&key(1)) != seen,
+            async || heard.changed(),
         )
         .await;
         finish.send(()).unwrap();
@@ -245,6 +245,49 @@ async fn a_publish_refused_on_every_try_clears_the_other_nodes_at_the_next_heart
     assert_eq!(
         reader.get::<String>(&key(1)).await.unwrap().as_deref(),
         Some("new")
+    );
+}
+
+#[tokio::test]
+async fn a_load_does_not_store_over_a_write_whose_invalidation_was_lost() {
+    let redis = Redis::start().await;
+    let Some((writer, reader)) = writer_and_reader(&redis).await else {
+        return;
+    };
+    let (started, start) = tokio::sync::oneshot::channel();
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let load = async move || {
+        started.send(()).unwrap();
+        finished.await.unwrap();
+
+        Ok::<_, CacheError>("loaded".to_owned())
+    };
+    let loading = tokio::spawn({
+        let reader = reader.clone();
+
+        async move { reader.get_or_set(&key("new"), load, None).await }
+    });
+
+    start.await.unwrap();
+    redis.set_user("writer", "-publish").await;
+    writer
+        .set(&key("new"), "new".to_owned(), None)
+        .await
+        .unwrap();
+    // The three tries are over well within this.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    redis.set_user("writer", "+publish").await;
+    eventually("the next heartbeat shows the number missing", async || {
+        local_value(&reader, &key("other")).await.is_none()
+    })
+    .await;
+    finish.send(()).unwrap();
+
+    assert_eq!(loading.await.unwrap().unwrap(), "loaded");
+    assert_eq!(
+        reader.get::<String>(&key("new")).await.unwrap().as_deref(),
+        Some("new"),
+        "the write stands"
     );
 }
 

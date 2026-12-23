@@ -551,6 +551,8 @@ impl<C: Clock> CacheStore for InMemoryCacheStore<C> {
         key: &str,
         entry: CacheEntry<CV>,
     ) -> Result<(), CacheError> {
+        // Counted first, so a `get_or_set` loading this key doesn't store over it.
+        self.locker.changed(key);
         self.set_in_span(key, entry);
 
         Ok(())
@@ -581,7 +583,7 @@ impl<C: Clock> CacheStore for InMemoryCacheStore<C> {
     async fn remove_prefix(&self, prefix: &str) -> Result<usize, CacheError> {
         let prefix = KeyPrefix::new(prefix)?;
 
-        self.locker.changed_all();
+        self.locker.changed_prefix(&prefix);
 
         let now = self.clock.instant();
         let mut removed = Vec::new();
@@ -1258,7 +1260,7 @@ mod tests {
         let store = store(&ManualClock::new(), InMemoryCacheSettings::default());
         let user = key(1);
 
-        for change in ["remove", "remove_prefix", "clear", "set"] {
+        for change in ["remove", "remove_prefix", "clear", "set", "set_entry"] {
             let (started, start) = tokio::sync::oneshot::channel();
             let (finish, finished) = tokio::sync::oneshot::channel::<()>();
             let load = async move || {
@@ -1276,12 +1278,17 @@ mod tests {
                 "remove" => _ = store.remove(&user).await.unwrap(),
                 "remove_prefix" => _ = store.remove_prefix("user").await.unwrap(),
                 "clear" => store.clear().await.unwrap(),
+                "set_entry" => {
+                    let after = CacheEntry::new("after".to_owned(), store.clock().now(), None);
+
+                    store.set_entry(&user, after).await.unwrap();
+                }
                 _ => store.set(&user, "after".to_owned(), None).await.unwrap(),
             }
             finish.send(()).unwrap();
 
             assert_eq!(loading.await.as_deref(), Ok("before"), "{change}");
-            let expected = (change == "set").then(|| "after".to_owned());
+            let expected = change.starts_with("set").then(|| "after".to_owned());
             assert_eq!(
                 store.get::<String>(&user).await.unwrap(),
                 expected,
@@ -1289,6 +1296,32 @@ mod tests {
             );
             store.clear().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn get_or_set_stores_what_it_loads_while_other_keys_change() {
+        let store = store(&ManualClock::new(), InMemoryCacheSettings::default());
+        let (user, loads) = (key(1), AtomicUsize::new(0));
+        let load = async || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            for id in 0..1_000 {
+                store.set(&format!("order:{id}"), id, None).await.unwrap();
+            }
+            store.remove("order:1").await.unwrap();
+            store.remove_prefix("order").await.unwrap();
+            tokio::task::yield_now().await;
+
+            Ok::<_, Infallible>("ada".to_owned())
+        };
+
+        let values = join_all((0..10).map(|_| store.get_or_set(&user, load, None))).await;
+
+        assert!(values.iter().all(|value| value.as_deref() == Ok("ada")));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.get::<String>(&user).await.unwrap().as_deref(),
+            Some("ada")
+        );
     }
 
     #[tokio::test]

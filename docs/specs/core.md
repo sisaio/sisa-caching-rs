@@ -53,14 +53,17 @@ Rules every store follows:
   of reading or loading again. One that comes after the load doesn't, so it never gets a value
   older than its call
   ([ADR-0008](../adr/0008-a-node-keeps-what-the-distributed-store-refuses.md)).
-- **A load never stores over a change.** The `Locker` also counts changes to 64 slots of keys:
-  `set`, `remove`, `remove_prefix` and `clear` count theirs before they touch the store. A hybrid
-  store counts the invalidations it hears from other nodes, and a change to every key when it may
-  have missed some: on a resubscription, a gap, a lost peer or a lost connection, but not on its
-  first subscription. `get_or_set` reads its key's
-  count before it loads and again before and after it stores. Moved before: it returns the loaded
-  value without storing it. Moved after: it removes what it stored, since the change may have
-  landed first. A write that `get_or_set` makes counts no change, or it would stop itself.
+- **A load never stores over a change.** The `Locker` also counts the changes to each key that a
+  `get_or_set` is loading or waiting for: `set`, `set_entry`, `remove`, `remove_prefix` and `clear`
+  count theirs before they touch the store, and a change to a key nobody loads costs one atomic
+  read. A hybrid store counts the invalidations it hears from other nodes, and a change to every key
+  when it may have missed some: on a resubscription, a gap, a lost peer or a lost connection, but
+  not on its first subscription. `get_or_set` watches its key from before it loads, and checks
+  before and after it stores. Changed before: it returns the loaded value without storing it.
+  Changed after: it removes what it stored, since the change may have landed first. That removal is
+  best effort: a call dropped before it, as on the caller's timeout, leaves the loaded value until
+  it expires, and so does a removal that fails, which logs a warning. `get_or_set` expects the one
+  change its own write counts, so it doesn't stop itself.
 
 ## Behaviour
 
@@ -91,7 +94,8 @@ answer:
 - `get_or_set` couldn't read what the key holds (it stores over it) or couldn't store what it
   loaded, logged at the first failure of a run and counted each time;
 - `get_or_set`'s lock wait timed out;
-- a refresh failed.
+- a refresh failed;
+- `get_or_set` couldn't remove a value it had stored while the key changed.
 
 The [hybrid store](hybrid.md#errors) adds its own.
 
