@@ -96,9 +96,9 @@ warning with the store, the `kind` and the error, and the next one it publishes 
 are published again` at info, while `sisa.caching.publish.failures` counts each failure.
 
 Each of these warnings comes once a minute at most, per store and operation. So a failure that comes
-and goes, such as one shard of a cluster down, logs one pair a minute, and an outage that starts
-within a minute of the last warning logs only once that minute is over, if it still goes on. The
-counters show both at once.
+and goes, such as one shard of a cluster down, logs one pair a minute. An outage that starts within a
+minute of the last warning logs at its first failure after that minute, or not at all if none comes,
+and a recovery logs only after a warning. The counters show every failure at once.
 
 The other warnings fire every time: a loaded value that `get_or_set` couldn't remove after its key
 changed during the write, which may leave an older value until it expires, a refresh whose load

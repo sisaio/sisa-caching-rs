@@ -96,9 +96,9 @@ writes still running, even those whose caller gave up, to publish their invalida
 publishes `stopping`: a last heartbeat that counts every number the writer handed out, which the
 other nodes check like any other and then forget the writer, instead of clearing their local layers
 `heartbeat_timeout_ms` later. No heartbeat follows it. Publishing it takes up to two seconds more; a
-server that doesn't answer by then, or that still holds up a heartbeat after the first two, gets no
-`stopping`, and the other nodes clear as they do for a node that stops without one. Only then does
-it stop the store's worker.
+server that doesn't answer by then may still deliver it. When a heartbeat is still held up after the
+first two, no `stopping` is sent. Nodes that don't get it clear as they do for a node that stops
+without one. Only then does it stop the store's worker.
 
 A service in another language that writes to Redis publishes the matching message after each
 write, so hybrid nodes drop their copies. It can leave out `seq` and the heartbeats, and nodes
