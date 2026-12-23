@@ -92,7 +92,10 @@ where
         if let Ok(value) = &loaded
             && !watch.changed()
         {
-            let stored = match entry(store, value.clone(), options) {
+            let entry = entry(store, value.clone(), options);
+            // Options out of range write nothing, so there is nothing to take back.
+            let writes = entry.is_ok();
+            let stored = match entry {
                 Ok(entry) => {
                     watch.expect_write();
                     store.set_entry(key, entry).await
@@ -106,7 +109,7 @@ where
             // landed first, so this one goes again. The change counts before it lands, so one
             // that isn't seen here lands after this write.
             if watch.changed() {
-                if let Err(error) = store.remove(key).await {
+                if writes && let Err(error) = store.remove(key).await {
                     tracing::warn!(store = %store.name(), %error, "could not remove a loaded value written while its key changed; it may be older than the change, and stays until it expires");
                 }
             } else if stored.is_err()
