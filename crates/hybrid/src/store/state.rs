@@ -160,8 +160,10 @@ pub(crate) struct State<C: Clock = SystemClock> {
     /// Whether the last distributed read failed and a local copy answered it, so a run of them
     /// warns once.
     pub(crate) reads_failing: AtomicBool,
-    /// Whether `shutdown` has started. A heartbeat holds it while it publishes, so none goes out
-    /// after the stop message.
+    /// Whether `shutdown` was called, so only the first call starts the stop.
+    stopping: AtomicBool,
+    /// Whether heartbeats are over. A heartbeat holds it while it publishes, so none goes out after
+    /// the stop message.
     pub(crate) stopped: tokio::sync::Mutex<bool>,
     /// Set once `shutdown` has sent the stop message and stopped the worker.
     pub(crate) shut_down: tokio::sync::SetOnce<()>,
@@ -182,6 +184,7 @@ impl<C: Clock> State<C> {
             sequence: Arc::default(),
             publishes_failing: AtomicBool::new(false),
             reads_failing: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             stopped: tokio::sync::Mutex::new(false),
             shut_down: tokio::sync::SetOnce::new(),
         }
@@ -195,6 +198,11 @@ impl<C: Clock> State<C> {
     /// to `promote`.
     pub(crate) fn generation(&self, key: &str) -> u64 {
         self.slot(key).load(Ordering::SeqCst)
+    }
+
+    /// Whether this `shutdown` is the first, which stops the store.
+    pub(crate) fn start_stopping(&self) -> bool {
+        !self.stopping.swap(true, Ordering::SeqCst)
     }
 
     pub(crate) fn local_reads_enabled(&self) -> bool {

@@ -20,7 +20,7 @@ use crate::server::{
 /// is told the whole layout with `DFLYCLUSTER CONFIG`, as Dragonfly's own orchestration does.
 #[derive(Debug)]
 pub struct RedisCluster {
-    _containers: Vec<ContainerAsync<GenericImage>>,
+    containers: Vec<ContainerAsync<GenericImage>>,
     /// Each node's address and port.
     addresses: Vec<(IpAddr, u16)>,
 }
@@ -52,7 +52,7 @@ impl RedisCluster {
         }
 
         let cluster = Self {
-            _containers: containers,
+            containers,
             addresses,
         };
         match server {
@@ -96,7 +96,7 @@ impl RedisCluster {
         }
 
         let cluster = Self {
-            _containers: containers,
+            containers,
             addresses: [6379, 6380, 6381].map(|port| (ip, port)).into(),
         };
         cluster.join().await;
@@ -235,6 +235,14 @@ impl RedisCluster {
         }
 
         nodes[target].clone()
+    }
+
+    /// Freezes every node: connections stay open but nothing answers, as on a network that drops
+    /// traffic silently.
+    pub async fn pause(&self) {
+        for node in &self.containers {
+            node.pause().await.unwrap();
+        }
     }
 
     /// One plain client per primary, to look at what each node holds.
