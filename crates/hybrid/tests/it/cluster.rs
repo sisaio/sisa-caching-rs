@@ -1,7 +1,7 @@
 //! Hybrid nodes on a three-primary cluster, started in Docker, whose backplane channel moves to
 //! another primary.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::common::{fast_heartbeats, key, local_value, start};
 use redis::cluster_async::ClusterConnection;
@@ -69,4 +69,23 @@ async fn invalidations_reach_other_nodes_after_the_channel_slot_moves() {
         an_invalidation_reaches(&writer, &reader)
     })
     .await;
+}
+
+/// A cluster connection waits for a reply for good, so nothing but `shutdown` itself ends its wait.
+#[tokio::test]
+async fn a_shutdown_ends_while_the_cluster_does_not_answer() {
+    let cluster = RedisCluster::start().await;
+    let node = node(&cluster).await;
+
+    cluster.pause().await;
+    // Long enough for a heartbeat to be waiting for its reply.
+    tokio::time::sleep(fast_heartbeats().worker.heartbeat_interval() * 3).await;
+
+    let started = Instant::now();
+
+    tokio::time::timeout(Duration::from_secs(10), node.shutdown())
+        .await
+        .expect("the shutdown ends");
+    assert!(started.elapsed() >= Duration::from_secs(2), "it waited");
+    assert!(!node.local_reads_enabled());
 }

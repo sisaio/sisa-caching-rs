@@ -14,6 +14,7 @@ use sisa_caching_core::{
 };
 use sisa_caching_memory::store::InMemoryCacheStore;
 use sisa_caching_redis::store::RedisCacheStore;
+use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::{
@@ -32,7 +33,8 @@ use super::{
 /// tries. A late or repeated invalidation only costs a cache miss, so retrying is always safe.
 const PUBLISH_ATTEMPTS: u32 = 3;
 
-/// How long `shutdown` waits for the writes still running and their invalidations.
+/// How long `shutdown` waits for the writes still running and their invalidations, and then again
+/// for the stop message. A cluster connection has no reply timeout of its own.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 /// Publishes `message` on `store`'s channel in up to `PUBLISH_ATTEMPTS` tries, and returns how
@@ -59,12 +61,21 @@ async fn send(
     }
 }
 
-/// The rest of `shutdown`, once heartbeats have stopped: waits for the writes still running, sends
-/// the stop message, and stops the worker.
+/// The rest of `shutdown`: ends the heartbeats, waits for the writes still running, sends the stop
+/// message, and stops the worker. Each wait has its limit, so a server that doesn't answer can't
+/// hold it up.
 async fn stop<C: Clock>(state: Arc<State<C>>, backplane: Arc<RedisBackplane>, worker: Worker) {
     let store = state.local_store.name();
     let sequence = &state.sequence;
-    let published = tokio::time::timeout(SHUTDOWN_WAIT, async {
+    let deadline = Instant::now() + SHUTDOWN_WAIT;
+
+    // Taken while no heartbeat is publishing, and every later one sees it and ends, so no heartbeat
+    // follows the stop message.
+    let heartbeats = tokio::time::timeout_at(deadline, async {
+        *state.stopped.lock().await = true;
+    })
+    .await;
+    let published = tokio::time::timeout_at(deadline, async {
         while !sequence.idle() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -81,10 +92,19 @@ async fn stop<C: Clock>(state: Arc<State<C>>, backplane: Arc<RedisBackplane>, wo
         Invalidation::Stopping,
     );
 
-    match send(&backplane, store, &stopping).await {
-        Ok(_) => tracing::info!(%store, "told the other nodes this one is stopping"),
-        Err(error) => {
+    // With a heartbeat stuck on the same connection, the stop message would be stuck behind it.
+    let told = match heartbeats {
+        Ok(()) => tokio::time::timeout(SHUTDOWN_WAIT, send(&backplane, store, &stopping)).await,
+        Err(elapsed) => Err(elapsed),
+    };
+
+    match told {
+        Ok(Ok(_)) => tracing::info!(%store, "told the other nodes this one is stopping"),
+        Ok(Err(error)) => {
             tracing::warn!(%store, %error, "could not publish the stop; other nodes clear once its heartbeats stop")
+        }
+        Err(_) => {
+            tracing::warn!(%store, "the server didn't answer in time to publish the stop; other nodes clear once its heartbeats stop")
         }
     }
 
@@ -321,33 +341,25 @@ impl<D: CacheStore + 'static, C: Clock> HybridCacheStore<D, C> {
     /// their local layers once its heartbeats have stopped for `heartbeat_timeout_ms`. Call it
     /// once, as the application shuts down, after its last write.
     ///
-    /// It waits up to two seconds for the writes still running, even those whose caller gave up,
-    /// to publish their invalidations. Then it publishes one `stopping` message that counts every
-    /// write, so a node that missed one clears, and stops the backplane worker for good, for every
-    /// clone, so reads go to the distributed store from then on. The stop runs in a task of its
-    /// own, so a caller that gives up on it doesn't cut it short, and every call, at the same time
-    /// or later, returns once it is done. A write after it still works, but the other nodes clear
-    /// once more when they don't hear from this node again. A node that stops without calling it
-    /// costs every other node one clear.
+    /// It waits up to two seconds for the writes still running, even those whose caller gave up, to
+    /// publish their invalidations. Then it publishes one `stopping` message that counts every
+    /// write, so a node that missed one clears, giving the server up to two seconds more, and stops
+    /// the backplane worker for good, for every clone, so reads go to the distributed store from
+    /// then on. The stop runs in a task of its own, so a caller that gives up on it doesn't cut it
+    /// short, and every call, at the same time or later, returns once it is done. A write after it
+    /// still works, but the other nodes clear once more when they don't hear from this node again.
+    /// A node that stops without calling it costs every other node one clear.
     pub async fn shutdown(&self) {
-        {
-            let mut stopped = self.state.stopped.lock().await;
-
-            if !*stopped {
-                // Taken while no heartbeat is publishing, and every later one sees it and ends, so
-                // no heartbeat follows the stop message.
-                *stopped = true;
-                // In a task of its own, so a caller that gives up can't leave the store half
-                // stopped.
-                tokio::spawn(
-                    stop(
-                        Arc::clone(&self.state),
-                        Arc::clone(&self.backplane),
-                        self.worker.clone(),
-                    )
-                    .in_current_span(),
-                );
-            }
+        if self.state.start_stopping() {
+            // In a task of its own, so a caller that gives up can't leave the store half stopped.
+            tokio::spawn(
+                stop(
+                    Arc::clone(&self.state),
+                    Arc::clone(&self.backplane),
+                    self.worker.clone(),
+                )
+                .in_current_span(),
+            );
         }
 
         // Every call, and not only the one that started it, returns once the stop is done.
