@@ -1809,6 +1809,45 @@ mod tests {
         }
     }
 
+    /// Sets its key to a newer value when cloned, as another caller may just then.
+    #[derive(Serialize, Deserialize)]
+    struct ChangesItsKey {
+        #[serde(skip)]
+        store: Option<InMemoryCacheStore<ManualClock>>,
+    }
+
+    // `get_or_set` clones a loaded value once it has checked that the key didn't change.
+    impl Clone for ChangesItsKey {
+        fn clone(&self) -> Self {
+            if let Some(store) = &self.store {
+                store
+                    .set(&key(1), "newer".to_owned(), None)
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+            }
+
+            Self { store: None }
+        }
+    }
+
+    #[tokio::test]
+    async fn get_or_set_with_refused_options_removes_no_newer_value() {
+        let store = store(&ManualClock::new(), InMemoryCacheSettings::default());
+        let load = async || {
+            Ok::<_, Infallible>(ChangesItsKey {
+                store: Some(store.clone()),
+            })
+        };
+        let refused = CacheOptions::with_ttl(secs(MAX_TTL_SECS + 1));
+
+        assert!(store.get_or_set(&key(1), load, refused).await.is_ok());
+        assert_eq!(
+            store.get::<String>(&key(1)).await.unwrap().as_deref(),
+            Some("newer")
+        );
+    }
+
     #[test]
     fn a_value_may_call_the_store_from_its_clone_or_drop() {
         let clock = ManualClock::new();
