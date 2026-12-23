@@ -173,6 +173,16 @@ async fn writer_and_reader(redis: &Redis) -> Option<(Node, Node)> {
     Some((writer, reader))
 }
 
+/// Waits until a node has given up on publishing an invalidation, after its last try.
+async fn publish_given_up(logs: &Logs) {
+    eventually("the publish gives up", async || {
+        logs.lines()
+            .iter()
+            .any(|line| line.contains("could not publish an invalidation"))
+    })
+    .await;
+}
+
 /// Waits until the server has refused a `publish` from `user`, as its ACL log records.
 async fn publish_refused(redis: &Redis, user: &str) {
     eventually("the server refuses a publish", async || {
@@ -226,6 +236,8 @@ async fn a_failed_publish_is_tried_again() {
 
 #[tokio::test]
 async fn a_publish_refused_on_every_try_clears_the_other_nodes_at_the_next_heartbeat() {
+    let logs = Logs::default();
+    let _logging = tracing::subscriber::set_default(logs.clone());
     let redis = Redis::start().await;
     let Some((writer, reader)) = writer_and_reader(&redis).await else {
         return;
@@ -233,8 +245,7 @@ async fn a_publish_refused_on_every_try_clears_the_other_nodes_at_the_next_heart
 
     redis.set_user("writer", "-publish").await;
     writer.set(&key(1), "new".to_owned(), None).await.unwrap();
-    // The three tries are over well within this.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    publish_given_up(&logs).await;
     redis.set_user("writer", "+publish").await;
 
     eventually("the next heartbeat shows the number missing", async || {
@@ -250,6 +261,8 @@ async fn a_publish_refused_on_every_try_clears_the_other_nodes_at_the_next_heart
 
 #[tokio::test]
 async fn a_load_does_not_store_over_a_write_whose_invalidation_was_lost() {
+    let logs = Logs::default();
+    let _logging = tracing::subscriber::set_default(logs.clone());
     let redis = Redis::start().await;
     let Some((writer, reader)) = writer_and_reader(&redis).await else {
         return;
@@ -274,8 +287,7 @@ async fn a_load_does_not_store_over_a_write_whose_invalidation_was_lost() {
         .set(&key("new"), "new".to_owned(), None)
         .await
         .unwrap();
-    // The three tries are over well within this.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    publish_given_up(&logs).await;
     redis.set_user("writer", "+publish").await;
     eventually("the next heartbeat shows the number missing", async || {
         local_value(&reader, &key("other")).await.is_none()
@@ -293,6 +305,8 @@ async fn a_load_does_not_store_over_a_write_whose_invalidation_was_lost() {
 
 #[tokio::test]
 async fn a_lost_invalidation_clears_the_other_nodes_once_the_writes_before_it_finish() {
+    let logs = Logs::default();
+    let _logging = tracing::subscriber::set_default(logs.clone());
     let redis = Redis::start().await;
     let Some(url) = redis.add_user("writer").await else {
         return;
@@ -329,8 +343,7 @@ async fn a_lost_invalidation_clears_the_other_nodes_once_the_writes_before_it_fi
     distributed.pause(false);
     redis.set_user("writer", "-publish").await;
     writer.remove(&key(2)).await.unwrap();
-    // The three tries are over well within this.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    publish_given_up(&logs).await;
     redis.set_user("writer", "+publish").await;
 
     // Heartbeats go out again, but none vouches for the lost number while the earlier write
@@ -359,6 +372,8 @@ async fn a_lost_invalidation_clears_the_other_nodes_once_the_writes_before_it_fi
 
 #[tokio::test]
 async fn a_publish_refused_before_a_node_first_hears_the_writer_clears_it_at_the_first_heartbeat() {
+    let logs = Logs::default();
+    let _logging = tracing::subscriber::set_default(logs.clone());
     let redis = Redis::start().await;
     let Some(url) = redis.add_user("writer").await else {
         return;
@@ -378,8 +393,7 @@ async fn a_publish_refused_before_a_node_first_hears_the_writer_clears_it_at_the
         .unwrap();
     reader.get::<String>(&key(1)).await.unwrap();
     writer.set(&key(1), "new".to_owned(), None).await.unwrap();
-    // The three tries are over well within this.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    publish_given_up(&logs).await;
     redis.set_user("writer", "+publish").await;
 
     eventually(
