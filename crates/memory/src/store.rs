@@ -1488,6 +1488,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failure_that_comes_and_goes_logs_one_pair() {
+        let logs = Logs::default();
+        let _logging = tracing::subscriber::set_default(logs.clone());
+        let store = store(&ManualClock::new(), InMemoryCacheSettings::default());
+        let load = async || Ok::<_, Infallible>("ada".to_owned());
+
+        // The first call of each key fails its reads, as the key holds another type, and the second
+        // one works.
+        for id in 0..100 {
+            store.set(&key(id), 42_u64, None).await.unwrap();
+            store.get_or_set(&key(id), load, None).await.unwrap();
+            store.get_or_set(&key(id), load, None).await.unwrap();
+        }
+
+        let logged = logs.lines();
+        let lines = logged.iter().filter(|line| line.contains("operation="));
+
+        assert_eq!(lines.count(), 2, "{logged:?}");
+    }
+
+    #[tokio::test]
     async fn the_purge_worker_logs_its_start_and_stops_with_the_last_clone() {
         let logs = Logs::default();
         let _logging = tracing::subscriber::set_default(logs.clone());

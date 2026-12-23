@@ -1,7 +1,4 @@
-use std::{
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use redis::IntoConnectionInfo;
 use sisa_caching_core::{
@@ -121,8 +118,9 @@ async fn stop<C: Clock>(state: Arc<State<C>>, backplane: Arc<RedisBackplane>, wo
 /// A heartbeat vouches only for a run of finished numbers, so a slow earlier write holds the clear
 /// back until it is done.
 ///
-/// Each failure is counted. Only the first of a run logs a warning, and the publish that ends the
-/// run an info line, so an outage logs two lines however many writes it fails.
+/// Each failure is counted. The first of a run logs a warning, and the publish that ends the run an
+/// info line, so an outage logs two lines however many writes it fails, and failures that come and
+/// go log such a pair once a minute at most.
 async fn publish<C: Clock>(
     publishing: Publishing,
     backplane: Arc<RedisBackplane>,
@@ -130,7 +128,6 @@ async fn publish<C: Clock>(
     mut message: BackplaneMessage,
 ) {
     let store = state.local_store.name();
-    let failing = &state.publishes_failing;
 
     message.seq = Some(publishing.seq);
 
@@ -138,20 +135,19 @@ async fn publish<C: Clock>(
         Ok(subscribers) => {
             METRICS.invalidation_delivered(store, subscribers);
 
-            // A load first, so a publish writes nothing while they work.
-            if failing.load(Ordering::Relaxed) && failing.swap(false, Ordering::Relaxed) {
+            if state.failed_publishes.worked() {
                 tracing::info!(%store, "invalidations are published again");
             }
         }
         Err(error) => {
             METRICS.publish_failed(store);
 
-            if !failing.swap(true, Ordering::Relaxed) {
+            if state.failed_publishes.failed() {
                 tracing::warn!(
                     %store,
                     %error,
                     kind = message.invalidation.kind(),
-                    "could not publish an invalidation; other nodes clear their local layers once this node's heartbeats cover it. Each failure is counted, and this logs again once one is published"
+                    "could not publish an invalidation; other nodes clear their local layers once this node's heartbeats cover it. Each failure is counted, and this warns once a minute at most"
                 );
             }
         }
@@ -449,13 +445,9 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
                     // Taken before the distributed read, so an invalidation that comes in during it
                     // keeps the value out of the local layer.
                     let generation = self.state.generation(key);
-                    let failing = &self.state.reads_failing;
                     let entry = match self.distributed_store.get_entry::<CV>(key).await {
                         Ok(entry) => {
-                            // A load first, so a read writes nothing while the store works.
-                            if failing.load(Ordering::Relaxed)
-                                && failing.swap(false, Ordering::Relaxed)
-                            {
+                            if self.state.failed_reads.worked() {
                                 tracing::info!(store = %self.name(), "distributed reads work again");
                             }
 
@@ -463,7 +455,7 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
                         }
                         // A copy this node holds, such as one a refused write kept, answers while
                         // the distributed store fails, even with local reads off. The failure
-                        // still counts, and a run of them warns once.
+                        // still counts, and warns as `FailureLog` picks.
                         Err(error) => {
                             let Some(entry) = self.state.local_copy::<CV>(key).await else {
                                 return Err(HybridCacheError::distributed(error));
@@ -471,8 +463,8 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
 
                             METRICS.failed(self.name(), "get");
 
-                            if !failing.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(store = %self.name(), %error, "distributed reads are failing; serving this node's local copies, counting each failure, and logging again once one works");
+                            if self.state.failed_reads.failed() {
+                                tracing::warn!(store = %self.name(), %error, "distributed reads are failing; serving this node's local copies, counting each failure, and warning once a minute at most");
                             }
 
                             return Ok(Some(entry));

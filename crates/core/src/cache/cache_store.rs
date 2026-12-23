@@ -1,24 +1,19 @@
-use std::{
-    future::Future,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
-};
+use std::{future::Future, time::Instant};
 
 use crate::{
     cache::{CacheEntry, CacheError, CacheOptions, CacheValue, KeyPrefix},
     clock::Clock,
+    failure_log::FailureLog,
     locker::{KeyGuard, Locker},
     metrics::METRICS,
     settings::CacheSettings,
 };
 
-/// Counts a failed store call in [`METRICS`], and logs the first failure of a run and the success
-/// that ends it, so an outage logs two lines however many calls fail. `failing` holds whether the
-/// last such call failed.
+/// Counts a failed store call in [`METRICS`], and logs the failures and successes `log` picks.
 fn record_outcome<S, T>(
     store: &S,
     operation: &'static str,
-    failing: &AtomicBool,
+    log: &FailureLog,
     result: &Result<T, S::Error>,
 ) where
     S: CacheStore + ?Sized,
@@ -27,13 +22,12 @@ fn record_outcome<S, T>(
         Err(error) => {
             METRICS.failed(store.name(), operation);
 
-            if !failing.swap(true, Ordering::Relaxed) {
-                tracing::warn!(store = %store.name(), operation, %error, "store calls are failing; get_or_set counts each failure and logs again once one works");
+            if log.failed() {
+                tracing::warn!(store = %store.name(), operation, %error, "store calls are failing; get_or_set counts each failure and warns once a minute at most");
             }
         }
         Ok(_) => {
-            // A load first, so a success writes nothing while the store works.
-            if failing.load(Ordering::Relaxed) && failing.swap(false, Ordering::Relaxed) {
+            if log.worked() {
                 tracing::info!(store = %store.name(), operation, "store calls work again");
             }
         }
@@ -106,7 +100,7 @@ where
                 Err(error) => Err(error.into()),
             };
 
-            record_outcome(store, "set", &locker.writes_failing, &stored);
+            record_outcome(store, "set", &locker.failed_writes, &stored);
 
             // A change that came between the check and the write: its write or removal may have
             // landed first, so this one goes again. The change counts before it lands, so one
@@ -129,7 +123,7 @@ where
     let read_entry = async || {
         let outcome = store.get_entry::<CV>(key).await;
 
-        record_outcome(store, "get", &locker.reads_failing, &outcome);
+        record_outcome(store, "get", &locker.failed_reads, &outcome);
         outcome
     };
     let needs_refresh = |entry: &CacheEntry<CV>| {
@@ -397,8 +391,9 @@ pub trait CacheStore: crate::sealed::Sealed + Send + Sync {
     /// caching it. The callers that were already waiting for that load get the value too, so
     /// while the server is down or refuses writes, one call per key at a time runs `load`, as
     /// when it works; a call that comes after the load runs it again. Each failure counts in
-    /// `sisa.caching.errors`; the first of a run logs a warning, and the success that ends it an
-    /// info line. Options out of range, such as a TTL over 365 days, fail the store the same way.
+    /// `sisa.caching.errors`; the first of a run logs a warning, once a minute at most, and the
+    /// success that ends it an info line. Options out of range, such as a TTL over 365 days, fail
+    /// the store the same way.
     fn get_or_set<CV, F, Fut, E>(
         &self,
         key: &str,

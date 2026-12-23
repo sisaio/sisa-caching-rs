@@ -92,7 +92,7 @@ them from `default()` and set fields on it.
 Some failures are logged as warnings and not returned, because the caller still gets a correct
 answer:
 - `get_or_set` couldn't read what the key holds (it stores over it) or couldn't store what it
-  loaded, logged at the first failure of a run and counted each time;
+  loaded, logged at the first failure of a run, once a minute at most, and counted each time;
 - `get_or_set`'s lock wait timed out;
 - a refresh failed;
 - `get_or_set` couldn't remove a value it had stored while the key changed.

@@ -30,6 +30,9 @@
 
 pub mod cache;
 pub mod clock;
+// Which failed calls to log: public for the store crates, not part of the API.
+#[doc(hidden)]
+pub mod failure_log;
 // The per-key locks under `get_or_set`: public for the store crates, not part of the API.
 #[doc(hidden)]
 pub mod locker;

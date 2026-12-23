@@ -12,6 +12,7 @@ use std::{
 use sisa_caching_core::{
     cache::{CacheEntry, CacheStore, CacheValue, KeyPrefix},
     clock::{Clock, SystemClock},
+    failure_log::FailureLog,
     locker::Locker,
 };
 use sisa_caching_memory::store::InMemoryCacheStore;
@@ -155,11 +156,10 @@ pub(crate) struct State<C: Clock = SystemClock> {
     removing: Arc<Removing>,
     /// Numbers this node's invalidations for its heartbeats.
     pub(crate) sequence: Arc<Sequence>,
-    /// Whether the last invalidation couldn't be published, so a run of failures warns once.
-    pub(crate) publishes_failing: AtomicBool,
-    /// Whether the last distributed read failed and a local copy answered it, so a run of them
-    /// warns once.
-    pub(crate) reads_failing: AtomicBool,
+    /// Which of the invalidations that couldn't be published to log.
+    pub(crate) failed_publishes: FailureLog,
+    /// Which of the failed distributed reads that a local copy answered to log.
+    pub(crate) failed_reads: FailureLog,
     /// Whether `shutdown` was called, so only the first call starts the stop.
     stopping: AtomicBool,
     /// Whether heartbeats are over. A heartbeat holds it while it publishes, so none goes out after
@@ -182,8 +182,8 @@ impl<C: Clock> State<C> {
             turns: RwLock::new(()),
             removing: Arc::default(),
             sequence: Arc::default(),
-            publishes_failing: AtomicBool::new(false),
-            reads_failing: AtomicBool::new(false),
+            failed_publishes: FailureLog::default(),
+            failed_reads: FailureLog::default(),
             stopping: AtomicBool::new(false),
             stopped: tokio::sync::Mutex::new(false),
             shut_down: tokio::sync::SetOnce::new(),
