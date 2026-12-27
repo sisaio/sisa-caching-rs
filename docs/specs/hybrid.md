@@ -36,7 +36,9 @@ Redis), and uses `RedisBackplane` (Redis pub/sub) to tell other nodes about writ
   invalidation waits for a copy in progress, so a slow read can't put back a value that was just
   invalidated, not even for a moment.
 - **Backplane worker:** applies other nodes' invalidations. Local reads are on only while it is
-  subscribed; every subscribe and every loss clears the local layer.
+  subscribed. Every subscribe and every loss clears the local layer. Above 65,536 outstanding
+  receipts per peer the worker clears and forgets the receipts. Only the writer's heartbeat
+  or stop confirms completion, so later advances can clear again for forgotten numbers.
 - Invalidations touch only local layers and generations, never Redis. Each message carries the
   writer's trace context.
 - **Channel:** each store publishes and subscribes on its own pub/sub channel,
