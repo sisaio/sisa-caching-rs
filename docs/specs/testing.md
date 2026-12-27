@@ -27,6 +27,8 @@ Every test starts a server of its own, so tests run side by side and share nothi
 `REDIS_IMAGE` picks the server for all of them: Redis, Valkey, Dragonfly or Garnet, with the
 default [CONTRIBUTING.md](../../CONTRIBUTING.md#tests) gives.
 
+The TLS helper waits until the mapped port accepts connections before returning the server.
+
 ## Guarantees and limits
 
 The suite needs Docker and nothing else.

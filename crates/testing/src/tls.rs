@@ -131,6 +131,14 @@ impl RedisTls {
             .expect("Docker must be running to start Redis for the tests");
         let port = container.get_host_port_ipv4(6379).await.unwrap();
 
+        // The server can log readiness before Docker exposes the host port.
+        crate::server::wait_for("the TLS port is reachable", async || {
+            tokio::net::TcpStream::connect(("localhost", port))
+                .await
+                .is_ok()
+        })
+        .await;
+
         Self {
             _container: container,
             url: match Server::current() {

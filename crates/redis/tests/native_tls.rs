@@ -31,8 +31,11 @@ async fn calls_fail_on_a_server_the_system_does_not_trust() {
 
     let error = store.get::<String>("user:1").await.err().unwrap();
 
+    // OpenSSL and macOS Security.framework describe the same trust failure differently.
+    let message = error.to_string();
     assert!(
-        error.to_string().contains("certificate verify failed"),
+        message.contains("certificate verify failed")
+            || message.contains("The certificate was not trusted"),
         "{error}"
     );
 }
