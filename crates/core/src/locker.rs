@@ -90,10 +90,9 @@ impl Watch<'_> {
         self.changes.load(Ordering::SeqCst) != self.seen
     }
 
-    /// Expects the one change that the watcher's own `set_entry` is about to count, as every store's
-    /// does before it writes, even when the write then fails.
+    /// Ignore both ends of the watcher's own write. A load can start between them.
     pub fn expect_write(&mut self) {
-        self.seen += 1;
+        self.seen += 2;
     }
 }
 
@@ -189,8 +188,8 @@ impl Locker {
         }
     }
 
-    /// Counts a change to `key`. A store calls it before it writes or removes the key, so a load
-    /// that checks after its own write either sees the change or is overwritten by it.
+    /// Counts a change to `key`. Stores count the start and completion of each write
+    /// or removal. A received invalidation counts once.
     pub fn changed(&self, key: &str) {
         if self.unused() {
             return;
@@ -394,6 +393,7 @@ mod tests {
         let mut watch = locker.watch("a");
 
         watch.expect_write();
+        locker.changed("a");
         locker.changed("a");
         assert!(!watch.changed());
 

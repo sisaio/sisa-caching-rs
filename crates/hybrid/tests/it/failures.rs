@@ -246,7 +246,9 @@ impl CacheStore for GatedStore {
         entry: CacheEntry<CV>,
     ) -> Result<(), CacheError> {
         self.locker.changed(key);
-        self.write(self.inner.set_entry(key, entry)).await
+        let result = self.write(self.inner.set_entry(key, entry)).await;
+        self.locker.changed(key);
+        result
     }
 
     async fn remove(&self, key: &str) -> Result<bool, CacheError> {
@@ -559,4 +561,46 @@ async fn a_refused_write_is_not_kept_over_a_later_one() {
         writer.get::<String>(&key(1)).await.unwrap().as_deref(),
         Some("later")
     );
+}
+
+#[tokio::test]
+async fn a_load_does_not_overwrite_a_mutation_already_in_flight() {
+    let redis = Redis::start().await;
+    for write in WRITES {
+        let gate = Arc::new(Gate::default());
+        let writer = node(
+            GatedStore {
+                inner: memory("users"),
+                locker: Locker::new(),
+                gate: gate.clone(),
+            },
+            &redis,
+        )
+        .await;
+        gate.before.store(true, Ordering::SeqCst);
+        let other = writer.clone();
+        let task = tokio::spawn(async move { write.run(&other).await.unwrap() });
+        reached(&gate.started).await;
+
+        let loaded = writer
+            .get_or_set(
+                &key(1),
+                async || {
+                    gate.before.store(false, Ordering::SeqCst);
+                    gate.release.add_permits(1);
+                    task.await.unwrap();
+                    Ok::<_, Infallible>("old".to_owned())
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(loaded, "old");
+        assert_eq!(
+            writer.get::<String>(&key(1)).await.unwrap().as_deref(),
+            write.result(),
+            "{write:?}"
+        );
+    }
 }

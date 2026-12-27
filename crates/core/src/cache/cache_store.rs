@@ -106,8 +106,8 @@ where
             record_outcome(store, "set", &locker.failed_writes, &stored);
 
             // A change that came between the check and the write: its write or removal may have
-            // landed first, so this one goes again. The change counts before it lands, so one
-            // that isn't seen here lands after this write.
+            // landed first, so this one goes again. Stores count both the start and the
+            // completion, since an earlier write can finish while the loader is running.
             if watch.changed() {
                 if writes && let Err(error) = store.remove(key).await {
                     tracing::warn!(store = %store.name(), %error, "could not remove a loaded value written while its key changed; it may be older than the change, and stays until it expires");

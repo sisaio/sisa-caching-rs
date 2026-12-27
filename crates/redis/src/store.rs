@@ -21,6 +21,23 @@ use crate::{
     settings::RedisCacheSettings,
 };
 
+// A write can finish after a loader starts watching, even when its caller cancels
+// while waiting for a reply. Count both ends, including errors and cancellation.
+struct Mutation<F: Fn()>(F);
+
+impl<F: Fn()> Mutation<F> {
+    fn start(count: F) -> Self {
+        count();
+        Self(count)
+    }
+}
+
+impl<F: Fn()> Drop for Mutation<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 const VALUE: &str = "value";
 const CREATED_AT: &str = "created_at";
 const TTL_MS: &str = "ttl_ms";
@@ -311,8 +328,7 @@ where
         key: &str,
         entry: CacheEntry<CV>,
     ) -> crate::error::Result<()> {
-        // Counted first, so a `get_or_set` loading this key doesn't store over it.
-        self.locker.changed(key);
+        let _mutation = Mutation::start(|| self.locker.changed(key));
 
         let redis_key = self.name.format_key(key);
         let encoded_value = serde_json::to_vec(&entry.value)?;
@@ -365,7 +381,7 @@ where
 
     #[tracing::instrument(level = "debug", name = "redis remove", skip_all, fields(key = %self.name.format_key(key)), err(level = "debug"))]
     async fn remove(&self, key: &str) -> crate::error::Result<bool> {
-        self.locker.changed(key);
+        let _mutation = Mutation::start(|| self.locker.changed(key));
 
         let removed: usize = redis::cmd("UNLINK")
             .arg(self.name.format_key(key))
@@ -379,13 +395,13 @@ where
     async fn remove_prefix(&self, prefix: &str) -> crate::error::Result<usize> {
         let prefix = KeyPrefix::new(prefix)?;
 
-        self.locker.changed_prefix(&prefix);
+        let _mutation = Mutation::start(|| self.locker.changed_prefix(&prefix));
         self.unlink(Some(prefix.as_str())).await
     }
 
     #[tracing::instrument(level = "debug", name = "redis clear", skip_all, fields(store = %self.name), err(level = "debug"))]
     async fn clear(&self) -> crate::error::Result<()> {
-        self.locker.changed_all();
+        let _mutation = Mutation::start(|| self.locker.changed_all());
         self.unlink(None).await?;
 
         Ok(())
@@ -395,6 +411,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_a_pending_write_notifies_a_later_loader() {
+        let locker = Locker::new();
+        let mutation = Mutation::start(|| locker.changed("item"));
+        let watch = locker.watch("item");
+        let pending = async move {
+            let _mutation = mutation;
+            std::future::pending::<()>().await;
+        };
+        assert!(!watch.changed());
+        drop(pending);
+        assert!(watch.changed());
+    }
 
     #[test]
     fn glob_characters_are_escaped() {
