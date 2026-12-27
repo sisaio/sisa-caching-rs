@@ -417,7 +417,7 @@ mod tests {
         let client = Client::open(url).unwrap();
         let sentinel = SentinelClient::build(
             vec![url],
-            "primary",
+            String::from("primary"),
             None,
             redis::sentinel::SentinelServerType::Master,
         )
