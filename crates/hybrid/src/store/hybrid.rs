@@ -4,7 +4,7 @@ use redis::IntoConnectionInfo;
 use sisa_caching_core::{
     cache::{CacheEntry, CacheError, CacheStore, CacheValue, KeyPrefix},
     clock::{Clock, SystemClock},
-    locker::Locker,
+    locker::{Completion, Locker},
     metrics::{Layer, METRICS, Reads},
     settings::CacheSettings,
     worker::Worker,
@@ -401,7 +401,16 @@ impl<D: CacheStore + 'static, C: Clock> HybridCacheStore<D, C> {
                 let result = tokio::spawn(write.in_current_span()).await;
 
                 // Count completion here even if the caller dropped its future.
-                state.count_change(&message.invalidation);
+                // A prefix walk can fail after removing some of its keys.
+                let rejected = match (&message.invalidation, &result) {
+                    (Invalidation::Key(_), Ok(Err(error))) => {
+                        D::write_completion(Some(error)) == Completion::Rejected
+                    }
+                    _ => false,
+                };
+                if !rejected {
+                    state.count_change(&message.invalidation);
+                }
                 state.apply(&message.invalidation).await;
                 tokio::spawn(publish(publishing, backplane, state, message).in_current_span());
 
@@ -426,6 +435,16 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
 
     fn cache_settings(&self) -> &CacheSettings {
         &self.cache_settings
+    }
+
+    fn write_completion(error: Option<&Self::Error>) -> Completion {
+        if let Some(HybridCacheError::Distributed(source)) = error
+            && let Some(cause) = source.downcast_ref::<D::Error>()
+            && D::write_completion(Some(cause)) == Completion::Rejected
+        {
+            return Completion::Rejected;
+        }
+        Completion::Counted
     }
 
     fn locker(&self) -> &Locker {
@@ -505,6 +524,10 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
                 async move |distributed| distributed.set_entry(&owned_key, entry).await,
             )
             .await;
+
+        if Self::write_completion(written.as_ref().err()) == Completion::Counted {
+            watch.expect_write();
+        }
 
         // A write the distributed store refused, as when it is down or full, stays in the local
         // layer, so this node serves it until the store is back, unless the key changed since.

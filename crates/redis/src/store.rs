@@ -10,7 +10,7 @@ use redis::{Client, IntoConnectionInfo, aio::ConnectionManager};
 use sisa_caching_core::{
     cache::{CacheEntry, CacheError, CacheStore, CacheValue, KEY_SEPARATOR, KeyPrefix},
     clock::{Clock, SystemClock},
-    locker::Locker,
+    locker::{Completion, Locker},
     metrics::{Layer, METRICS, Reads},
     settings::CacheSettings,
 };
@@ -22,19 +22,21 @@ use crate::{
 };
 
 // A write can finish after a loader starts watching, even when its caller cancels
-// while waiting for a reply. Count both ends, including errors and cancellation.
-struct Mutation<F: Fn()>(F);
+// while waiting for a reply. Count cancellation and ambiguous errors.
+struct Mutation<F: Fn()>(Option<F>);
 
 impl<F: Fn()> Mutation<F> {
     fn start(count: F) -> Self {
         count();
-        Self(count)
+        Self(Some(count))
     }
 }
 
 impl<F: Fn()> Drop for Mutation<F> {
     fn drop(&mut self) {
-        (self.0)();
+        if let Some(count) = &self.0 {
+            count();
+        }
     }
 }
 
@@ -286,6 +288,20 @@ where
         &self.settings.common
     }
 
+    fn write_completion(error: Option<&Self::Error>) -> Completion {
+        match error {
+            Some(RedisCacheError::Json(_)) => Completion::Rejected,
+            Some(RedisCacheError::Redis(error))
+                if error.is_connection_refusal()
+                    || error.kind()
+                        == redis::ErrorKind::Server(redis::ServerErrorKind::ExecAbort) =>
+            {
+                Completion::Rejected
+            }
+            _ => Completion::Counted,
+        }
+    }
+
     fn locker(&self) -> &Locker {
         &self.locker
     }
@@ -328,7 +344,7 @@ where
         key: &str,
         entry: CacheEntry<CV>,
     ) -> crate::error::Result<()> {
-        let _mutation = Mutation::start(|| self.locker.changed(key));
+        self.locker.changed(key);
 
         let redis_key = self.name.format_key(key);
         let encoded_value = serde_json::to_vec(&entry.value)?;
@@ -374,9 +390,17 @@ where
             }
         }
 
-        pipe.query_async::<()>(&mut conn).await?;
-
-        Ok(())
+        // Encoding can fail before a command exists. From here on cancellation
+        // may leave the transaction in flight.
+        let mut mutation = Mutation(Some(|| self.locker.changed(key)));
+        let result = pipe
+            .query_async::<()>(&mut conn)
+            .await
+            .map_err(RedisCacheError::from);
+        if Self::write_completion(result.as_ref().err()) == Completion::Rejected {
+            mutation.0 = None;
+        }
+        result
     }
 
     #[tracing::instrument(level = "debug", name = "redis remove", skip_all, fields(key = %self.name.format_key(key)), err(level = "debug"))]

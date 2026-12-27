@@ -55,15 +55,16 @@ Rules every store follows:
   ([ADR-0008](../adr/0008-a-node-keeps-what-the-distributed-store-refuses.md)).
 - **A load never stores over a change.** The `Locker` also counts the changes to each key that a
   `get_or_set` is loading or waiting for: `set`, `set_entry`, `remove`, `remove_prefix` and `clear`
-  count both before and after touching the store. A loader starting during a write sees its
-  completion. Each count for an unclaimed key costs one atomic read. A hybrid store counts the
+  count before touching the store. They count again if the change landed or might have landed.
+  A loader starting during a write sees its completion unless the store knows it did nothing.
+  Each count for an unclaimed key costs one atomic read. A hybrid store counts the
   invalidations it hears from other nodes, and a change to every key
   when it may have missed some: on a resubscription, a gap, a lost peer or a lost connection, but
   not on its first subscription. `get_or_set` watches its key from before it loads, and checks
   before and after it stores. Changed before: it returns the loaded value without storing it.
   Changed after: it removes what it stored, since the change may have landed first. That removal is
   best effort: a call dropped before it, as on the caller's timeout, leaves the loaded value until
-  it expires, and so does a removal that fails, which logs a warning. `get_or_set` expects both
+  it expires, and so does a removal that fails, which logs a warning. `get_or_set` ignores the
   counts from its own write, so it doesn't stop itself.
 
 ## Behaviour

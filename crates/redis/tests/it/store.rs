@@ -426,3 +426,19 @@ async fn get_or_set_callers_of_one_key_share_one_load_while_the_server_is_down()
     }
     assert_eq!(loads.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn a_json_encoding_failure_counts_only_the_start_of_the_write() {
+    let redis = Redis::start().await;
+    let store = store(&redis).await;
+    let mut watch = store.locker().watch("item");
+    watch.expect_write();
+
+    // JSON object keys cannot be pairs.
+    let value = std::collections::BTreeMap::from([((1, 2), 3)]);
+    assert!(matches!(
+        store.set("item", value, None).await,
+        Err(RedisCacheError::Json(_))
+    ));
+    assert!(!watch.changed());
+}

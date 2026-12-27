@@ -30,6 +30,10 @@ key in the database, not only the store's, so their cost grows with the whole da
 10 million keys, a `remove_prefix` takes about 10,000 round trips at the default `scan_batch_size`
 of 1,000. Give caches a database or an instance of their own, or raise `scan_batch_size`.
 
+A JSON encoding failure, a refused connection or an aborted transaction counts only at the
+start of a `set_entry`. A lost reply or cancellation while waiting for Redis counts again,
+since Redis may have applied the write. See [the store contract](core.md#the-store-contract).
+
 [Flows](../flows.md#redis-store-write-and-read) draws a write and a read.
 
 ## Guarantees and limits

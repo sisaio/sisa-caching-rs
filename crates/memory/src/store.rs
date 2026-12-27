@@ -14,7 +14,7 @@ use std::{
 use sisa_caching_core::{
     cache::{CacheEntry, CacheError, CacheStore, CacheValue, KeyPrefix},
     clock::{Clock, SystemClock},
-    locker::Locker,
+    locker::{Completion, Locker},
     metrics::{Layer, METRICS, Reads},
     settings::CacheSettings,
     worker::Worker,
@@ -479,6 +479,10 @@ impl<C: Clock> CacheStore for InMemoryCacheStore<C> {
 
     fn cache_settings(&self) -> &CacheSettings {
         &self.settings.common
+    }
+
+    fn write_completion(_error: Option<&Self::Error>) -> Completion {
+        Completion::Counted
     }
 
     fn locker(&self) -> &Locker {

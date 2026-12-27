@@ -326,7 +326,7 @@ impl<C: Clock> State<C> {
     }
 
     /// Counts a change to the keys `invalidation` covers in the `get_or_set` locker, so a load of
-    /// one of them that runs now stores nothing. Local mutations count at both ends.
+    /// one of them that runs now stores nothing. Local mutations also count when they may have landed.
     pub(crate) fn count_change(&self, invalidation: &Invalidation) {
         match invalidation {
             Invalidation::Key(key) => self.locker.changed(key),
