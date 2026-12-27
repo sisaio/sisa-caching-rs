@@ -17,6 +17,9 @@ same entries.
 
 ## Behaviour
 
+Clones share entries and load locks. Applying `with_settings` starts a new empty store with
+its own locks and purge worker, independent of earlier clones.
+
 `InMemoryCacheStore` keeps `shards` hash maps (16 by default), each behind its own lock. An entry
 stays for its remaining TTL; a hybrid's local layer keeps it for `local.ttl_secs` at most. Past
 `max_entries`, a write starts a trim that drops expired entries, then the least recently used ones
