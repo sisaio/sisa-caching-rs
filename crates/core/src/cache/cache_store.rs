@@ -109,7 +109,11 @@ where
             // landed first, so this one goes again. The change counts before it lands, so one
             // that isn't seen here lands after this write.
             if watch.changed() {
-                if writes && let Err(error) = store.remove(key).await {
+                let cleanup = match &stored {
+                    Ok(()) => true,
+                    Err(error) => writes && !store.rejected_load(key, error).await,
+                };
+                if cleanup && let Err(error) = store.remove(key).await {
                     tracing::warn!(store = %store.name(), %error, "could not remove a loaded value written while its key changed; it may be older than the change, and stays until it expires");
                 }
             } else if stored.is_err()

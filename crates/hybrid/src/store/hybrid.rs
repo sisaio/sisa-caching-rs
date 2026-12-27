@@ -588,4 +588,21 @@ impl RedisHybridCacheStore {
 impl<D: CacheStore + 'static, C: Clock> sisa_caching_core::sealed::Sealed
     for HybridCacheStore<D, C>
 {
+    async fn rejected_load(
+        &self,
+        key: &str,
+        error: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> bool {
+        if let Some(HybridCacheError::Distributed(source)) = error.downcast_ref()
+            && self
+                .distributed_store
+                .rejected_load(key, source.as_ref())
+                .await
+        {
+            // Redis received nothing. Only this node could have kept the refused load.
+            self.state.apply(&Invalidation::Key(key.to_owned())).await;
+            return true;
+        }
+        false
+    }
 }
