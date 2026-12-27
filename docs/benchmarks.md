@@ -20,6 +20,7 @@ leaves that cost out of the previous release's column.
 | memory | get hit, get miss, set, remove | One call on a store with one shard. `set` builds a new value and writes it over the same key each time; `remove` takes out a key written just before it, untimed |
 | memory | get_or_set hit | `get_or_set` when the value is cached, so the loader never runs |
 | memory | get_or_set miss | `get_or_set` when the key is missing: a read, the key's lock, a second read, the loader and the write. The key is removed before each call, untimed |
+| memory | prefix change after 100k claims | Notify loaders of a nonmatching prefix after a burst of 100,000 claims leaves one loader active |
 | memory 8 tasks | get hit, shards 1 and 16 | Eight tasks reading different keys at once, through one map or sixteen |
 | memory 1M entries | remove_prefix, nothing matches | `remove_prefix` on a store of a million entries in one map, when no key matches |
 | memory 1M entries | purge, nothing expired | A purge of that store when nothing has expired |

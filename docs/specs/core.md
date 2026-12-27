@@ -53,6 +53,8 @@ Rules every store follows:
   of reading or loading again. One that comes after the load doesn't, so it never gets a value
   older than its call
   ([ADR-0008](../adr/0008-a-node-keeps-what-the-distributed-store-refuses.md)).
+- The lock registry uses a tree so a prefix change or clear walks only live claims, even
+  after a burst of loads. Claim lookup and removal cost logarithmic time in active keys.
 - **A load never stores over a change.** The `Locker` also counts the changes to each key that a
   `get_or_set` is loading or waiting for: `set`, `set_entry`, `remove`, `remove_prefix` and `clear`
   count theirs before they touch the store, and a change to a key nobody loads costs one atomic
