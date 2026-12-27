@@ -75,6 +75,17 @@ impl Drop for Claim<'_> {
     }
 }
 
+/// How a store reports the end of a write to the key's watchers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completion {
+    /// Older store versions count only the start, whatever the outcome.
+    Legacy,
+    /// The store knows the write did nothing.
+    Rejected,
+    /// The write landed or might have landed.
+    Counted,
+}
+
 /// Tells whether one key changed since [`Locker::watch`].
 #[must_use]
 pub struct Watch<'a> {
@@ -90,9 +101,9 @@ impl Watch<'_> {
         self.changes.load(Ordering::SeqCst) != self.seen
     }
 
-    /// Ignore both ends of the watcher's own write. A load can start between them.
+    /// Ignore one notification from the watcher's own write.
     pub fn expect_write(&mut self) {
-        self.seen += 2;
+        self.seen += 1;
     }
 }
 
@@ -189,7 +200,7 @@ impl Locker {
     }
 
     /// Counts a change to `key`. Stores count the start and completion of each write
-    /// or removal. A received invalidation counts once.
+    /// or removal unless definitely rejected. A received invalidation counts once.
     pub fn changed(&self, key: &str) {
         if self.unused() {
             return;
@@ -393,7 +404,6 @@ mod tests {
         let mut watch = locker.watch("a");
 
         watch.expect_write();
-        locker.changed("a");
         locker.changed("a");
         assert!(!watch.changed());
 

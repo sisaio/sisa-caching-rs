@@ -25,7 +25,8 @@ Redis), and uses `RedisBackplane` (Redis pub/sub) to tell other nodes about writ
 - **Write:** evict locally, write the distributed store, evict again, publish an
   invalidation (a key, a prefix, or clear). The steps after the first eviction run in their own
   task, so a cancelled caller can't stop the publish. That task also tells loaders when the
-  distributed write finishes. The call returns after the second eviction,
+  distributed write finishes, unless the store knows it rejected the single-key change.
+  The call returns after the second eviction,
   or for a prefix once its keys read as misses, as its walk runs on the blocking pool; the
   publish and its retries finish in the background. A `set_entry` the distributed store refuses
   then keeps its entry in the local layer, unless the key changed since it started, so the node

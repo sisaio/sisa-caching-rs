@@ -16,7 +16,7 @@ use crate::common::{WRITES, Write, backplane, fast_retries, key, local_value, me
 use sisa_caching_core::{
     cache::{CacheEntry, CacheError, CacheStore, CacheValue, KeyPrefix},
     clock::{Clock, SystemClock},
-    locker::Locker,
+    locker::{Completion, Locker},
     settings::CacheSettings,
 };
 use sisa_caching_hybrid::{error::HybridCacheError, store::HybridCacheStore};
@@ -225,6 +225,14 @@ impl CacheStore for GatedStore {
         self.inner.cache_settings()
     }
 
+    fn write_completion(error: Option<&Self::Error>) -> Completion {
+        if error.is_some() {
+            Completion::Rejected
+        } else {
+            Completion::Counted
+        }
+    }
+
     fn locker(&self) -> &Locker {
         &self.locker
     }
@@ -247,7 +255,9 @@ impl CacheStore for GatedStore {
     ) -> Result<(), CacheError> {
         self.locker.changed(key);
         let result = self.write(self.inner.set_entry(key, entry)).await;
-        self.locker.changed(key);
+        if result.is_ok() {
+            self.locker.changed(key);
+        }
         result
     }
 
@@ -603,4 +613,89 @@ async fn a_load_does_not_overwrite_a_mutation_already_in_flight() {
             "{write:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_older_refusal_does_not_remove_a_successful_fill() {
+    let gate = Arc::new(Gate::default());
+    let store = gated(&gate);
+    gate.before.store(true, Ordering::SeqCst);
+    let older = tokio::spawn({
+        let store = store.clone();
+        async move { store.set(&key(1), "older".to_owned(), None).await }
+    });
+    reached(&gate.started).await;
+    let fill = tokio::spawn(load(&store, "loaded"));
+    reached(&gate.started).await;
+
+    // Release the two writers in FIFO order, refusing only the first.
+    gate.refuse.store(true, Ordering::SeqCst);
+    gate.release.add_permits(1);
+    assert!(older.await.unwrap().is_err());
+    gate.refuse.store(false, Ordering::SeqCst);
+    gate.before.store(false, Ordering::SeqCst);
+    gate.release.add_permits(1);
+    assert_eq!(fill.await.unwrap(), "loaded");
+    assert_eq!(
+        store.get::<String>(&key(1)).await.unwrap().as_deref(),
+        Some("loaded")
+    );
+}
+
+#[tokio::test]
+async fn an_older_refusal_does_not_prevent_a_waiter_taking_a_refused_fill() {
+    let gate = Arc::new(Gate::default());
+    let store = gated(&gate);
+    gate.before.store(true, Ordering::SeqCst);
+    let older = tokio::spawn({
+        let store = store.clone();
+        async move { store.set(&key(1), "older".to_owned(), None).await }
+    });
+    reached(&gate.started).await;
+    let mut waiter = Box::pin(load(&store, "duplicate"));
+    let name = key(1);
+    let fill = store.get_or_set(
+        &name,
+        async || {
+            assert!((&mut waiter).now_or_never().is_none());
+            Ok::<_, Infallible>("loaded".to_owned())
+        },
+        None,
+    );
+    let release = async {
+        reached(&gate.started).await;
+        gate.refuse.store(true, Ordering::SeqCst);
+        gate.release.add_permits(1);
+        assert!(older.await.unwrap().is_err());
+        gate.before.store(false, Ordering::SeqCst);
+        gate.release.add_permits(1);
+    };
+    let (result, ()) = tokio::join!(fill, release);
+    assert_eq!(result.unwrap(), "loaded");
+    assert_eq!(waiter.await, "loaded");
+}
+
+#[tokio::test]
+async fn an_older_refusal_does_not_prevent_a_later_local_fallback() {
+    let redis = Redis::start().await;
+    let gate = Arc::new(Gate::default());
+    let (writer, _reader) = writer_and_reader(&gate, &redis).await;
+    gate.before.store(true, Ordering::SeqCst);
+    gate.refuse.store(true, Ordering::SeqCst);
+    let write = |value: &'static str| {
+        let writer = writer.clone();
+        tokio::spawn(async move { writer.set(&key(1), value.to_owned(), None).await })
+    };
+    let older = write("older");
+    reached(&gate.started).await;
+    let later = write("later");
+    reached(&gate.started).await;
+    gate.release.add_permits(1);
+    assert!(older.await.unwrap().is_err());
+    gate.release.add_permits(1);
+    assert!(later.await.unwrap().is_err());
+    assert_eq!(
+        local_value(&writer, &key(1)).await.as_deref(),
+        Some("later")
+    );
 }

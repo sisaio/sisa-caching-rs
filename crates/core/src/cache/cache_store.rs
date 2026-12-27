@@ -4,7 +4,7 @@ use crate::{
     cache::{CacheEntry, CacheError, CacheOptions, CacheValue, KeyPrefix},
     clock::Clock,
     failure_log::FailureLog,
-    locker::{KeyGuard, Locker},
+    locker::{Completion, KeyGuard, Locker},
     metrics::METRICS,
     settings::CacheSettings,
 };
@@ -98,7 +98,11 @@ where
             let stored = match entry {
                 Ok(entry) => {
                     watch.expect_write();
-                    store.set_entry(key, entry).await
+                    let result = store.set_entry(key, entry).await;
+                    if S::write_completion(result.as_ref().err()) == Completion::Counted {
+                        watch.expect_write();
+                    }
+                    result
                 }
                 Err(error) => Err(error.into()),
             };
@@ -272,6 +276,13 @@ pub trait CacheStore: crate::sealed::Sealed + Send + Sync {
     /// with another.
     #[doc(hidden)]
     fn locker(&self) -> &Locker;
+
+    /// Whether this store counted a second change for a completed write. Keep the
+    /// single count for stores built against an earlier version of core.
+    #[doc(hidden)]
+    fn write_completion(_error: Option<&Self::Error>) -> Completion {
+        Completion::Legacy
+    }
 
     /// Where `set` and `get_or_set` read the time.
     #[doc(hidden)]
