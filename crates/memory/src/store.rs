@@ -221,6 +221,7 @@ impl<C: Clock> InMemoryCacheStore<C> {
     pub fn with_settings(mut self, settings: InMemoryCacheSettings) -> Result<Self, CacheError> {
         settings.validate()?;
         self.entries = Arc::new(Entries::new(settings.memory.shards()));
+        self.locker = Arc::default();
         // New entries need a purge of their own; the store this came from keeps its own.
         self.worker = Worker::new();
         self.settings = settings;
@@ -1932,5 +1933,27 @@ mod tests {
 
         done.recv_timeout(Duration::from_secs(5))
             .expect("a value called the store while the store held its lock");
+    }
+
+    #[tokio::test]
+    async fn a_store_with_new_settings_does_not_share_loads_with_its_old_clones() {
+        let original = InMemoryCacheStore::new("app").unwrap();
+        let separate = original
+            .clone()
+            .with_settings(InMemoryCacheSettings::default())
+            .unwrap();
+        original
+            .get_or_set(
+                "k",
+                || async {
+                    separate.set("k", 2u64, None).await.unwrap();
+                    Ok::<_, ()>(1u64)
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(original.get::<u64>("k").await.unwrap(), Some(1));
+        assert_eq!(separate.get::<u64>("k").await.unwrap(), Some(2));
     }
 }
