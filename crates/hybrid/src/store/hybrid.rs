@@ -30,6 +30,10 @@ use super::{
 /// tries. A late or repeated invalidation only costs a cache miss, so retrying is always safe.
 const PUBLISH_ATTEMPTS: u32 = 3;
 
+/// Enough for three normal 500 ms replies and both retry delays, even on a connection
+/// configured without a reply timeout.
+pub(crate) const PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How long `shutdown` waits for the writes still running and their invalidations, and then again
 /// for the stop message. A cluster connection has no reply timeout of its own.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
@@ -121,37 +125,51 @@ async fn stop<C: Clock>(state: Arc<State<C>>, backplane: Arc<RedisBackplane>, wo
 /// Each failure is counted. The first of a run logs a warning, and the publish that ends the run an
 /// info line, so an outage logs two lines however many writes it fails, and failures that come and
 /// go log such a pair once a minute at most.
-async fn publish<C: Clock>(
+fn publish<C: Clock>(
     publishing: Publishing,
     backplane: Arc<RedisBackplane>,
     state: Arc<State<C>>,
     mut message: BackplaneMessage,
 ) {
-    let store = state.local_store.name();
+    let kind = message.invalidation.kind();
+    let failed = move |node: &State<C>, error: &dyn std::fmt::Display| {
+        let store = node.local_store.name();
+        METRICS.publish_failed(store);
+        if node.failed_publishes.failed() {
+            tracing::warn!(
+                %store,
+                %error,
+                kind,
+                "could not publish an invalidation; other nodes clear their local layers once this node's heartbeats cover it. Each failure is counted, and this warns once a minute at most"
+            );
+        }
+    };
+
+    // Never queue a task for a permit. Dropping the sequence number leaves a gap
+    // that the next covering heartbeat reports, just like an exhausted retry.
+    let Ok(permit) = Arc::clone(&state.publishers).try_acquire_owned() else {
+        failed(&state, &"too many pending publishes");
+        return;
+    };
 
     message.seq = Some(publishing.seq);
-
-    match send(&backplane, store, &message).await {
-        Ok(subscribers) => {
-            METRICS.invalidation_delivered(store, subscribers);
-
-            if state.failed_publishes.worked() {
-                tracing::info!(%store, "invalidations are published again");
+    tokio::spawn(
+        async move {
+            let _pending = (publishing, permit);
+            let store = state.local_store.name();
+            match tokio::time::timeout(PUBLISH_TIMEOUT, send(&backplane, store, &message)).await {
+                Ok(Ok(subscribers)) => {
+                    METRICS.invalidation_delivered(store, subscribers);
+                    if state.failed_publishes.worked() {
+                        tracing::info!(%store, "invalidations are published again");
+                    }
+                }
+                Ok(Err(error)) => failed(&state, &error),
+                Err(error) => failed(&state, &error),
             }
         }
-        Err(error) => {
-            METRICS.publish_failed(store);
-
-            if state.failed_publishes.failed() {
-                tracing::warn!(
-                    %store,
-                    %error,
-                    kind = message.invalidation.kind(),
-                    "could not publish an invalidation; other nodes clear their local layers once this node's heartbeats cover it. Each failure is counted, and this warns once a minute at most"
-                );
-            }
-        }
-    }
+        .in_current_span(),
+    );
 }
 
 /// An in-memory layer in front of a distributed store, with invalidations carried by a
@@ -400,7 +418,7 @@ impl<D: CacheStore + 'static, C: Clock> HybridCacheStore<D, C> {
                 let result = tokio::spawn(write.in_current_span()).await;
 
                 state.apply(&message.invalidation).await;
-                tokio::spawn(publish(publishing, backplane, state, message).in_current_span());
+                publish(publishing, backplane, state, message);
 
                 result
             }
@@ -588,4 +606,51 @@ impl RedisHybridCacheStore {
 impl<D: CacheStore + 'static, C: Clock> sisa_caching_core::sealed::Sealed
     for HybridCacheStore<D, C>
 {
+}
+
+#[tokio::test]
+async fn a_full_publisher_leaves_a_gap_and_a_stall_releases_its_permit() {
+    // A listener that never answers holds even the first connection attempt.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let backplane = Arc::new(
+        RedisBackplane::connect(format!("redis://{address}"))
+            .await
+            .unwrap(),
+    );
+    let state = Arc::new(State::new(InMemoryCacheStore::new("app").unwrap()));
+    let permits = state.publishers.available_permits();
+    let _held = state
+        .publishers
+        .acquire_many(u32::try_from(permits - 1).unwrap())
+        .await
+        .unwrap();
+    let start = || {
+        publish(
+            state.sequence.start(),
+            backplane.clone(),
+            state.clone(),
+            BackplaneMessage::new(state.node_id.clone(), Invalidation::Clear),
+        )
+    };
+
+    start();
+    assert_eq!(state.publishers.available_permits(), 0);
+    for _ in 0..100 {
+        start();
+    }
+    assert_eq!(state.sequence.finished(), 0, "the first publish still runs");
+    assert!(
+        state.failed_publishes.worked(),
+        "overflow counted immediately"
+    );
+    let _permit = tokio::time::timeout(
+        PUBLISH_TIMEOUT + Duration::from_millis(500),
+        state.publishers.acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(state.sequence.finished(), 101);
+    assert!(state.sequence.idle());
 }

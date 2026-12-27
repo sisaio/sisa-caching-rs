@@ -226,8 +226,10 @@ serves it until Redis is back ([ADR-0008](adr/0008-a-node-keeps-what-the-distrib
 The entry is kept only if no write or removal of the key on node A, and no invalidation of it from
 another node, came after the write started. Removals keep nothing.
 
-If every publish try fails, the write has already returned the Redis result. The failure is
-counted, and the first of a run logs a warning. Node A's first heartbeat after this write, and
+At most 1,024 invalidations publish concurrently per node. A publish with no free permit,
+a two-second timeout across all attempts or a final error leaves the write result intact.
+Each failure counts and the first of a run logs a warning.
+Node A's first heartbeat after this write, and
 every write A started before it, has finished shows node B the missing sequence number, and node B
 clears its local layer.
 

@@ -318,6 +318,10 @@ impl SentinelConnection {
                 sentinel
             }
         };
+        self.refresh(&mut sentinel, seen).await
+    }
+
+    async fn refresh(&self, sentinel: &mut Sentinel, seen: u64) -> RedisResult<Primary> {
         let found = self.look_up(&mut sentinel.client, seen).await;
 
         if let Err(error) = &found {
@@ -361,9 +365,12 @@ impl SentinelConnection {
         } else {
             // The command's own error says more than a failed lookup would, so it returns now,
             // and the lookup runs on its own task for the commands after it.
-            let follower = self.clone();
-
-            tokio::spawn(async move { _ = follower.follow(generation).await });
+            // Claim the lookup before spawning. Every other failure can return immediately
+            // while a background or foreground caller already has the Sentinel client.
+            if let Ok(mut sentinel) = Arc::clone(&self.sentinel).try_lock_owned() {
+                let follower = self.clone();
+                tokio::spawn(async move { _ = follower.refresh(&mut sentinel, generation).await });
+            }
             reply
         }
     }
@@ -403,6 +410,60 @@ mod tests {
     use sisa_caching_testing::RedisSentinel;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_burst_of_timeouts_starts_one_background_lookup() {
+        let url = "redis://127.0.0.1:1";
+        let client = Client::open(url).unwrap();
+        let sentinel = SentinelClient::build(
+            vec![url],
+            "primary",
+            None,
+            redis::sentinel::SentinelServerType::Master,
+        )
+        .unwrap();
+        let conn = SentinelConnection {
+            sentinel: Arc::new(Mutex::new(Sentinel {
+                client: sentinel,
+                failed: None,
+            })),
+            lookups: Arc::default(),
+            primary: Arc::new(RwLock::new(Primary {
+                generation: 0,
+                connection: ConnectionManager::new_lazy_with_config(
+                    client.clone(),
+                    connection_config(),
+                )
+                .unwrap(),
+                client,
+            })),
+        };
+
+        // The current-thread runtime cannot poll the spawned lookup until this task yields.
+        for _ in 0..100 {
+            let result = conn
+                .send(
+                    |_| async {
+                        Err::<(), _>(RedisError::from(std::io::Error::from(
+                            std::io::ErrorKind::TimedOut,
+                        )))
+                    },
+                    |_| false,
+                )
+                .await;
+            assert!(result.is_err());
+        }
+        assert!(conn.sentinel.try_lock().is_err());
+        assert_eq!(
+            Arc::strong_count(&conn.lookups),
+            2,
+            "one task holds a clone"
+        );
+        let _guard = tokio::time::timeout(std::time::Duration::from_secs(5), conn.sentinel.lock())
+            .await
+            .unwrap();
+        assert_eq!(conn.lookups.load(Ordering::Relaxed), 1);
+    }
 
     #[tokio::test]
     async fn a_caller_behind_a_clone_that_moved_takes_its_primary_without_a_lookup() {

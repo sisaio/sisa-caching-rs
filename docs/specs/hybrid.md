@@ -39,6 +39,10 @@ Redis), and uses `RedisBackplane` (Redis pub/sub) to tell other nodes about writ
   subscribed; every subscribe and every loss clears the local layer.
 - Invalidations touch only local layers and generations, never Redis. Each message carries the
   writer's trace context.
+- **Background work:** each node allows 1,024 simultaneous invalidation publishes. A full
+  set of permits or a two-second deadline across all attempts counts as a publish failure.
+  The next covering heartbeat exposes the missing number. Heartbeats have their own two-second
+  deadline and need no permit. These limits leave the distributed operation itself unchanged.
 - **Channel:** each store publishes and subscribes on its own pub/sub channel,
   `<store>:backplane`, so a node gets only the messages of the stores it runs. On a cluster,
   sharded pub/sub puts each store's channel on the node that owns its slot.
@@ -81,8 +85,8 @@ row about local copies, invalidations and heartbeats there is this crate's.
 
 On top of [what `get_or_set` logs and doesn't return](core.md#errors), the hybrid store logs
 these as warnings, because the caller still gets a correct answer:
-- a publish failed after three tries, logged at the first failure of a run, once a minute at most,
-  and counted each time;
+- a publish failed, timed out or exceeded the concurrency limit. Each failure counts.
+  The first of a run logs once a minute at most.
 - a distributed read failed and the local copy answered it, logged at the first of a run, once a
   minute at most, with `distributed reads work again` at info once one works after a warning, and
   counted each time;
