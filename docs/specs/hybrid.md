@@ -33,6 +33,8 @@ Redis), and uses `RedisBackplane` (Redis pub/sub) to tell other nodes about writ
   serves what `get_or_set` loads from memory while the store is down or full. The clear when the
   backplane subscribes again drops those copies
   ([ADR-0008](../adr/0008-a-node-keeps-what-the-distributed-store-refuses.md)).
+- If a concurrent change races a load whose Redis encoding fails, only the local copy
+  needs eviction. Redis never received the load.
 - **Generations:** each key hashes to one of 64 counters. An invalidation bumps the counter before
   it evicts, and a read only copies into the local layer if the counter didn't move. An
   invalidation waits for a copy in progress, so a slow read can't put back a value that was just

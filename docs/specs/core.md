@@ -62,7 +62,7 @@ Rules every store follows:
   when it may have missed some: on a resubscription, a gap, a lost peer or a lost connection, but
   not on its first subscription. `get_or_set` watches its key from before it loads, and checks
   before and after it stores. Changed before: it returns the loaded value without storing it.
-  Changed after: it removes what it stored, since the change may have landed first. That removal is
+  Changed after: it removes what it may have stored if the change landed first. That removal is
   best effort: a call dropped before it, as on the caller's timeout, leaves the loaded value until
   it expires, and so does a removal that fails, which logs a warning. `get_or_set` ignores the
   counts from its own write, so it doesn't stop itself.

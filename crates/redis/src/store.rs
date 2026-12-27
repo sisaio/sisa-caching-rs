@@ -269,7 +269,15 @@ impl RedisCacheStore {
 }
 
 // Marks this as one of the stores that may implement `CacheStore`.
-impl<Conn: RedisConnection> sisa_caching_core::sealed::Sealed for RedisCacheStore<Conn> {}
+impl<Conn: RedisConnection> sisa_caching_core::sealed::Sealed for RedisCacheStore<Conn> {
+    async fn rejected_load(
+        &self,
+        _key: &str,
+        error: &(dyn std::error::Error + Send + Sync + 'static),
+    ) -> bool {
+        matches!(error.downcast_ref(), Some(RedisCacheError::Json(_)))
+    }
+}
 
 // The cache API, one Redis hash per key.
 impl<Conn> CacheStore for RedisCacheStore<Conn>

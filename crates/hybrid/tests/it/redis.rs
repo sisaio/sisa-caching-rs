@@ -380,3 +380,41 @@ async fn while_redis_is_down_a_node_loads_a_key_once_and_serves_it_from_memory_u
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_encode_does_not_remove_a_concurrent_write() {
+    #[derive(Clone, serde::Deserialize)]
+    struct Unencodable {
+        #[serde(skip)]
+        write: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl serde::Serialize for Unencodable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            self.write.as_ref().unwrap()();
+            Err(serde::ser::Error::custom("failed encoding"))
+        }
+    }
+
+    async fn check<S: CacheStore + Clone + 'static>(store: S) {
+        let writer = store.clone();
+        let write = move || {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(writer.set("k", 2u64, None))
+            })
+            .unwrap();
+        };
+        let value = Unencodable {
+            write: Some(std::sync::Arc::new(write)),
+        };
+        store
+            .get_or_set("k", async move || Ok::<_, Infallible>(value), None)
+            .await
+            .unwrap();
+        assert_eq!(store.get::<u64>("k").await.unwrap(), Some(2));
+    }
+
+    let redis = Redis::start().await;
+    check(RedisCacheStore::new("direct", redis.connection().await).unwrap()).await;
+    check(node(&redis).await).await;
+}

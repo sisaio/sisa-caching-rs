@@ -30,6 +30,10 @@ key in the database, not only the store's, so their cost grows with the whole da
 10 million keys, a `remove_prefix` takes about 10,000 round trips at the default `scan_batch_size`
 of 1,000. Give caches a database or an instance of their own, or raise `scan_batch_size`.
 
+A JSON encoding failure sends no write. If a key changes during encoding, `get_or_set`
+leaves the concurrent Redis value alone. A lost reply can mean the write took effect, so
+the usual cleanup still applies.
+
 [Flows](../flows.md#redis-store-write-and-read) draws a write and a read.
 
 ## Guarantees and limits

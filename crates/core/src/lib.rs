@@ -47,7 +47,17 @@ pub mod worker;
 #[doc(hidden)]
 pub mod sealed {
     /// Implemented by each store this workspace ships.
-    pub trait Sealed {}
+    pub trait Sealed {
+        /// Whether a failed write definitely sent nothing and any local copy is gone.
+        /// Ambiguous errors still need the usual removal when the key changed.
+        fn rejected_load(
+            &self,
+            _key: &str,
+            _error: &(dyn std::error::Error + Send + Sync + 'static),
+        ) -> impl Future<Output = bool> + Send {
+            async { false }
+        }
+    }
 }
 
 pub use cache::{
