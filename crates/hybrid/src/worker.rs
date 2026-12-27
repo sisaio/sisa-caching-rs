@@ -186,10 +186,9 @@ impl Peers {
                 peer.received.insert(seq);
             }
 
-            // A heartbeat that stays below what keeps arriving, as while one publish is stuck,
-            // vouches for none of it. The clear covers every number up to the highest received.
+            // Forget receipts, never advance the writer's watermark. An earlier write may
+            // commit after this clear, so a later heartbeat must still check the whole range.
             if peer.received.len() > RECEIVED_LIMIT {
-                peer.finished = peer.received.last().copied();
                 peer.received.clear();
 
                 return Some(Gap::Untracked);
@@ -597,10 +596,12 @@ mod tests {
         assert_eq!(peers.receive(&key(last)), Some(Gap::Untracked));
         assert_eq!(held(&peers), 0);
 
-        // The clear covered every number up to the last received, 1 included.
-        assert_eq!(peers.receive(&key(1)), None);
+        // A refill can precede write 1, whose invalidation is then lost.
         assert_eq!(peers.receive(&heartbeat(0)), None);
+        assert_eq!(peers.receive(&heartbeat(1)), Some(Gap::Missing));
+        assert_eq!(peers.receive(&heartbeat(1)), None);
         assert_eq!(peers.receive(&key(last + 1)), None);
+        assert_eq!(peers.receive(&heartbeat(last)), Some(Gap::Missing));
         assert_eq!(peers.receive(&heartbeat(last + 1)), None);
         assert_eq!(held(&peers), 0);
     }
