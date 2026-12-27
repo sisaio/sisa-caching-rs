@@ -2,7 +2,7 @@
 
 use std::{
     any::Any,
-    collections::HashMap,
+    collections::BTreeMap,
     sync::{
         Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -174,7 +174,9 @@ impl std::fmt::Debug for KeyGuard<'_> {
 /// so while nothing loads it costs one atomic read.
 #[derive(Debug, Default)]
 pub struct Locker {
-    locks: StdMutex<HashMap<String, KeyLock>>,
+    // Prefix changes walk live keys under this mutex. A hash table would also scan
+    // empty buckets retained after a large burst of claims.
+    locks: StdMutex<BTreeMap<String, KeyLock>>,
     /// How many keys `locks` holds, so a change can tell without locking it that nobody loads.
     claimed: AtomicUsize,
     pub(crate) failed_reads: FailureLog,
@@ -271,7 +273,7 @@ impl Locker {
         (claim, lock)
     }
 
-    fn lock_registry(&self) -> StdMutexGuard<'_, HashMap<String, KeyLock>> {
+    fn lock_registry(&self) -> StdMutexGuard<'_, BTreeMap<String, KeyLock>> {
         self.locks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -396,6 +398,22 @@ mod tests {
 
         assert!(locker.lock_registry().is_empty());
         assert!(locker.unused());
+    }
+
+    #[test]
+    fn a_prefix_change_reaches_the_watch_left_after_a_burst() {
+        let locker = Locker::new();
+        let held = locker.watch("user:42");
+        let burst: Vec<_> = (0..10_000)
+            .map(|id| locker.watch(&id.to_string()))
+            .collect();
+
+        drop(burst);
+        assert_eq!(locker.lock_registry().len(), 1);
+        locker.changed_prefix(&KeyPrefix::new("other").unwrap());
+        assert!(!held.changed());
+        locker.changed_prefix(&KeyPrefix::new("user").unwrap());
+        assert!(held.changed());
     }
 
     #[tokio::test]

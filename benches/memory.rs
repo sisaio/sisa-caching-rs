@@ -197,9 +197,24 @@ fn large(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// One long-running loader keeps its claim across a burst of short loads.
+fn prefix_after_burst(criterion: &mut Criterion) {
+    let locker = sisa_caching_core::locker::Locker::new();
+    let _held = locker.watch("user:42");
+    let prefix = sisa_caching_core::KeyPrefix::new("other").unwrap();
+    let burst: Vec<_> = (0..100_000)
+        .map(|id| locker.watch(&id.to_string()))
+        .collect();
+
+    drop(burst);
+    criterion.bench_function("memory/prefix change after 100k claims", |bencher| {
+        bencher.iter(|| locker.changed_prefix(black_box(&prefix)));
+    });
+}
+
 criterion_group! {
     name = benches;
     config = sisa_caching_benches::criterion();
-    targets = single, parallel, large
+    targets = single, parallel, large, prefix_after_burst
 }
 criterion_main!(benches);
