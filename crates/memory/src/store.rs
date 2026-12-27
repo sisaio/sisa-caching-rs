@@ -554,6 +554,7 @@ impl<C: Clock> CacheStore for InMemoryCacheStore<C> {
         // Counted first, so a `get_or_set` loading this key doesn't store over it.
         self.locker.changed(key);
         self.set_in_span(key, entry);
+        self.locker.changed(key);
 
         Ok(())
     }
@@ -564,6 +565,7 @@ impl<C: Clock> CacheStore for InMemoryCacheStore<C> {
 
         let removed = write(self.entries.shard(key)).remove(key);
 
+        self.locker.changed(key);
         if removed.is_some() {
             self.entries.len.fetch_sub(1, Ordering::Relaxed);
         }
@@ -590,6 +592,7 @@ impl<C: Clock> CacheStore for InMemoryCacheStore<C> {
 
         self.extract(&mut removed, |key, _| prefix.matches(key));
 
+        self.locker.changed_prefix(&prefix);
         let live = removed
             .iter()
             .filter(|(_, stored)| !stored.is_expired(now))
@@ -619,6 +622,7 @@ impl<C: Clock> CacheStore for InMemoryCacheStore<C> {
             })
             .collect();
 
+        self.locker.changed_all();
         // The store is empty now; freeing what it held can take a while.
         off_async_thread(move || drop(cleared));
 

@@ -385,6 +385,7 @@ impl<D: CacheStore + 'static, C: Clock> HybridCacheStore<D, C> {
         let state = Arc::clone(&self.state);
         let backplane = Arc::clone(&self.backplane);
 
+        state.count_change(&message.invalidation);
         state.apply(&message.invalidation).await;
 
         let write = operation(Arc::clone(&self.distributed_store));
@@ -399,6 +400,8 @@ impl<D: CacheStore + 'static, C: Clock> HybridCacheStore<D, C> {
                 // In its own task too, so a write that panics is still evicted and published below.
                 let result = tokio::spawn(write.in_current_span()).await;
 
+                // Count completion here even if the caller dropped its future.
+                state.count_change(&message.invalidation);
                 state.apply(&message.invalidation).await;
                 tokio::spawn(publish(publishing, backplane, state, message).in_current_span());
 
@@ -494,10 +497,8 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
     async fn set_entry<CV: CacheValue>(&self, key: &str, entry: CacheEntry<CV>) -> Result<()> {
         let (owned_key, kept) = (key.to_owned(), entry.clone());
 
-        // Counted first, so a `get_or_set` loading this key doesn't store over it.
-        self.state.locker.changed(key);
-
-        let watch = self.state.locker.watch(key);
+        let mut watch = self.state.locker.watch(key);
+        watch.expect_write();
         let written = self
             .mutate(
                 Invalidation::Key(key.to_owned()),
@@ -522,8 +523,6 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
     async fn remove(&self, key: &str) -> Result<bool> {
         let key = key.to_owned();
 
-        self.state.locker.changed(&key);
-
         self.mutate(Invalidation::Key(key.clone()), async move |distributed| {
             distributed.remove(&key).await
         })
@@ -534,7 +533,6 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
     async fn remove_prefix(&self, prefix: &str) -> Result<usize> {
         let prefix = KeyPrefix::new(prefix)?;
 
-        self.state.locker.changed_prefix(&prefix);
         self.mutate(
             Invalidation::Prefix(prefix.clone()),
             async move |distributed| distributed.remove_prefix(prefix.as_str()).await,
@@ -544,7 +542,6 @@ impl<D: CacheStore + 'static, C: Clock> CacheStore for HybridCacheStore<D, C> {
 
     #[tracing::instrument(name = "hybrid clear", skip_all, fields(store = %self.name()), err(level = "debug"))]
     async fn clear(&self) -> Result<()> {
-        self.state.locker.changed_all();
         self.mutate(Invalidation::Clear, async move |distributed| {
             distributed.clear().await
         })
