@@ -22,6 +22,8 @@ use tracing::Span;
 use crate::backplane::{Invalidation, NodeId};
 
 const GENERATION_SLOTS: usize = 64;
+/// Bound the tasks a stalled backplane can retain for one store.
+const MAX_PUBLISHES: usize = 1_024;
 /// Prefixes being removed at once, past which another prefix clears the local layer instead.
 const REMOVING_LIMIT: usize = 16;
 
@@ -156,6 +158,8 @@ pub(crate) struct State<C: Clock = SystemClock> {
     removing: Arc<Removing>,
     /// Numbers this node's invalidations for its heartbeats.
     pub(crate) sequence: Arc<Sequence>,
+    /// Each detached publish holds a permit until it completes or times out.
+    pub(crate) publishers: Arc<tokio::sync::Semaphore>,
     /// Which of the invalidations that couldn't be published to log.
     pub(crate) failed_publishes: FailureLog,
     /// Which of the failed distributed reads that a local copy answered to log.
@@ -182,6 +186,7 @@ impl<C: Clock> State<C> {
             turns: RwLock::new(()),
             removing: Arc::default(),
             sequence: Arc::default(),
+            publishers: Arc::new(tokio::sync::Semaphore::new(MAX_PUBLISHES)),
             failed_publishes: FailureLog::default(),
             failed_reads: FailureLog::default(),
             stopping: AtomicBool::new(false),

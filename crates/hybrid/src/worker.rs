@@ -77,8 +77,12 @@ async fn send_heartbeats<C: Clock>(
             Invalidation::Heartbeat,
         );
 
-        if let Err(error) = backplane.publish(&heartbeat).await {
-            tracing::debug!(%store, %error, "could not publish a heartbeat");
+        match tokio::time::timeout(crate::store::PUBLISH_TIMEOUT, backplane.publish(&heartbeat))
+            .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::debug!(%store, %error, "could not publish a heartbeat"),
+            Err(_) => tracing::debug!(%store, "heartbeat publish timed out"),
         }
     }
 }

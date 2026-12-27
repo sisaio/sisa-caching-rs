@@ -91,7 +91,8 @@ they failed: the first of a run logs a warning with the store and the error, and
 the distributed store answers logs `distributed reads work again` at info, while
 `sisa.caching.errors` counts each one with `operation` `get`.
 
-It does the same for the invalidations it can't publish: the first of a run logs a
+Publish failures include timeouts and a full set of publish permits.
+For invalidations it can't publish, the first of a run logs a
 warning with the store, the `kind` and the error, and the next one it publishes logs `invalidations
 are published again` at info, while `sisa.caching.publish.failures` counts each failure.
 

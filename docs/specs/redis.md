@@ -36,6 +36,9 @@ the usual cleanup still applies.
 
 [Flows](../flows.md#redis-store-write-and-read) draws a write and a read.
 
+Sentinel recovery after an ambiguous I/O failure claims the lookup lock before spawning a
+background task. Calls that find a lookup running return their own errors immediately.
+
 ## Guarantees and limits
 
 The library's guarantees are in [Architecture](../architecture.md#guarantees-and-limits), and
