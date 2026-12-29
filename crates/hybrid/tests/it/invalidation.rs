@@ -202,6 +202,14 @@ async fn publish_refused(redis: &Redis, user: &str) {
     .await;
 }
 
+/// Refuses `user`'s publishes, and waits until one is refused. A server may answer before the rule
+/// reaches connections already open, as Dragonfly can, so a publish right after `set_user` could
+/// still go out. The user's node must be sending heartbeats: one of those is what is refused.
+async fn refuse_publishes(redis: &Redis, user: &str) {
+    redis.set_user(user, "-publish").await;
+    publish_refused(redis, user).await;
+}
+
 #[tokio::test]
 async fn a_failed_publish_is_tried_again() {
     let redis = Redis::start().await;
@@ -243,7 +251,7 @@ async fn a_publish_refused_on_every_try_clears_the_other_nodes_at_the_next_heart
         return;
     };
 
-    redis.set_user("writer", "-publish").await;
+    refuse_publishes(&redis, "writer").await;
     writer.set(&key(1), "new".to_owned(), None).await.unwrap();
     publish_given_up(&logs).await;
     redis.set_user("writer", "+publish").await;
@@ -282,7 +290,7 @@ async fn a_load_does_not_store_over_a_write_whose_invalidation_was_lost() {
     });
 
     start.await.unwrap();
-    redis.set_user("writer", "-publish").await;
+    refuse_publishes(&redis, "writer").await;
     writer
         .set(&key("new"), "new".to_owned(), None)
         .await
@@ -341,7 +349,7 @@ async fn a_lost_invalidation_clears_the_other_nodes_once_the_writes_before_it_fi
     });
     distributed.write_started.notified().await;
     distributed.pause(false);
-    redis.set_user("writer", "-publish").await;
+    refuse_publishes(&redis, "writer").await;
     writer.remove(&key(2)).await.unwrap();
     publish_given_up(&logs).await;
     redis.set_user("writer", "+publish").await;
@@ -383,7 +391,7 @@ async fn a_publish_refused_before_a_node_first_hears_the_writer_clears_it_at_the
 
     // From here nothing of the writer's reaches the reader, which subscribes and copies the old
     // value, as after a failover that the writer's connection takes longer to follow.
-    redis.set_user("writer", "-publish").await;
+    refuse_publishes(&redis, "writer").await;
 
     let reader = heartbeating_node(&distributed, redis.url()).await;
 
