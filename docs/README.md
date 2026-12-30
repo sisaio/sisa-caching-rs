@@ -1,5 +1,6 @@
 # sisa-caching docs
 
+<!-- own: intro -->
 sisa-caching gives a Rust service one caching API over three stores. Pick a store when the
 service starts; the code that reads and writes the cache stays the same. Add the `sisa-caching`
 crate with the store's feature; none is on by default.
@@ -9,9 +10,11 @@ crate with the store's feature; none is on by default.
 | `InMemoryCacheStore` | `memory` | In the process | One process, or data that can differ per process |
 | `RedisCacheStore` | `redis` | A Redis-family server | Several processes, or other languages, share the data |
 | `HybridCacheStore` | `hybrid` | In each process, in front of Redis | Several processes share the data and reads must be local-fast |
+<!-- end own -->
 
 ## Layout
 
+<!-- own: layout -->
 ```text
 docs/
 ├── README.md          this page: the index and the words used everywhere
@@ -25,15 +28,16 @@ docs/
 ├── adr/               architecture decision records: why it is this way
 └── templates/         the crate spec and the flow; the ADR template is in adr/
 ```
+<!-- end own -->
 
 At the repository root: [ROADMAP.md](../ROADMAP.md) for what comes next,
 [CHANGELOG.md](../CHANGELOG.md) for what shipped, [CONTRIBUTING.md](../CONTRIBUTING.md) for the
 checks, code style and Git rules, [SECURITY.md](../SECURITY.md), and [AGENTS.md](../AGENTS.md) for
-coding agents. What each type does for users is in its Rust docs, not here: to use a store, its
-API docs on docs.rs come with examples.
+coding agents. What each type does for users is in its Rust docs, not here.
 
 ## Where to start
 
+<!-- own: start -->
 | You want to | Read |
 | --- | --- |
 | See how the parts fit, what the library promises and what each failure does | [architecture.md](architecture.md) |
@@ -46,9 +50,11 @@ API docs on docs.rs come with examples.
 | Know why something was chosen, before proposing another way | [adr/](adr/README.md) |
 | Know what's next | [ROADMAP.md](../ROADMAP.md) |
 | Contribute, commit, release | [CONTRIBUTING.md](../CONTRIBUTING.md) |
+<!-- end own -->
 
 ## Words used everywhere
 
+<!-- own: words -->
 - **Store name**: a string such as `app`, checked when the store is built, that keeps one
   store's keys apart from another's.
 - **Key**: any string, such as `user:v1:42`, with levels separated by `:`. On a server the full
@@ -65,20 +71,21 @@ API docs on docs.rs come with examples.
   expired entries; the hybrid store's backplane worker applies other nodes' invalidations.
 - **Backplane** and **invalidation**: after a hybrid write, the writing node publishes an
   invalidation over Redis pub/sub, the backplane, and every other node drops its local copy.
+<!-- end own -->
 
 ## How docs grow
 
 Docs change in the same PR as the code they describe.
 
-1. **A change to what a crate does:** update its page in [specs/](specs/README.md), and the
-   diagram in [flows.md](flows.md) if a step changes.
-2. **A change to a key, the Redis entry or the invalidation message:** update
-   [formats.md](formats.md). It is part of the public API, so the change is breaking.
+1. **A change to what a crate does:** update its page in [specs/](specs/README.md), and the diagram
+   of a flow whose step changes.
+2. **A change to a data format, a setting, a metric or anything else users match on:** update the
+   page that lists it. It is part of the public API, so the change is breaking.
 3. **A new crate:** copy [templates/crate-spec.md](templates/crate-spec.md) to
-   `specs/<crate>.md`, and add it to the [specs index](specs/README.md) and the
-   [crate map](architecture.md#crates).
-4. **A new flow across crates:** add a section to [flows.md](flows.md), in the shape of
-   [templates/flow-spec.md](templates/flow-spec.md).
+   `specs/<crate>.md`, and add it to the [specs index](specs/README.md) and the crate map in
+   [architecture.md](architecture.md).
+4. **A new flow across crates:** describe it in the shape of
+   [templates/flow-spec.md](templates/flow-spec.md), in `flows.md`.
 5. **A choice that is hard to reverse, or that changes a rule or a dependency:** write an
    [ADR](adr/README.md). An accepted ADR is never rewritten; a new one supersedes it.
 

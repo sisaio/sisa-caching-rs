@@ -6,21 +6,23 @@
 #   PR up to date with main; nothing else touches it;
 # - when a push to main changes the version or the changelog, as merging that PR does, and its
 #   version has no `v<version>` tag yet: tags the commit, creates the GitHub release from the
-#   changelog as a draft, runs the benchmarks for it, waits for CI to pass on that commit and for
-#   the maintainer to approve the `release` environment, publishes the crates to crates.io, checks
-#   that crates.io serves the `.crate` files the tag packages to and attaches them with a signed
-#   provenance attestation to the draft, and then publishes the release. A version with no section
-#   in the changelog isn't released, so a change to Cargo.toml before the first release PR, such
-#   as a dependency bump, tags nothing.
+#   changelog as a draft, waits for CI to pass on that commit and for the maintainer to approve
+#   the `release` environment, publishes the crates to crates.io, checks that crates.io serves the
+#   `.crate` files the tag packages to and attaches them with a signed provenance attestation to
+#   the draft, and then publishes the release. A version with no section in the changelog isn't
+#   released, so a change to Cargo.toml before the first release PR, such as a dependency bump,
+#   tags nothing.
 #
-# crates.io is the one step nobody can undo, so it comes last, after the benchmark table is on the
-# draft and someone has read it. Releases are immutable once published, so the release stays a
-# draft until every crate is out. If crates.io rejects a crate, the tag stays: ship the fix as the
-# next version, or have an admin delete the tag and the draft.
+# crates.io is the one step nobody can undo, so it comes last, after the maintainer has read the
+# draft. Releases are immutable once published, so the release stays a draft until every crate is
+# out. If crates.io rejects a crate, the tag stays: ship the fix as the next version, or have an
+# admin delete the tag and the draft.
 #
 # Publishing uses the `CARGO_REGISTRY_TOKEN` secret while it is set, and crates.io trusted
 # publishing from the `release` environment once it is deleted. A crate's very first publish
 # needs the token.
+#
+# The same file in every sisaio crate repository, except for what stands between `own` comments.
 name: Release
 
 on:
@@ -104,6 +106,9 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
+  # own: jobs
+  # Runs the benchmarks and puts their table and report on the draft, for the maintainer to read
+  # before approving.
   bench:
     name: bench
     needs: tag
@@ -113,6 +118,7 @@ jobs:
     uses: ./.github/workflows/bench.yml
     with:
       tag: ${{ needs.tag.outputs.tag }}
+  # end own
 
   # The ci workflow's run for this exact commit must succeed. A failed or cancelled run, or none
   # within the timeout, stops the release before crates.io.
@@ -141,9 +147,8 @@ jobs:
             sleep 30
           done
 
-  # Waits for the maintainer to approve the `release` environment, after reading the benchmark
-  # table on the draft. It runs even when the benchmarks failed, so that call is theirs. Each crate
-  # whose version crates.io already has is skipped, so a re-run finishes a half-done publish.
+  # Waits for the maintainer to approve the `release` environment, after reading the draft. Each
+  # crate whose version crates.io already has is skipped, so a re-run finishes a half-done publish.
   #
   # crates.io limits how fast one account publishes: 5 crates it has never seen, then one more
   # every 10 minutes, and 30 new versions of crates it has, then one more a minute. Past the limit
@@ -154,8 +159,11 @@ jobs:
   # publishes new versions, whose limit clears in a minute.
   publish:
     name: publish
+    # own: publish-needs
+    # It runs even when the benchmarks failed: whether to publish then is the maintainer's call.
     needs: [tag, bench, ci]
     if: always() && needs.tag.outputs.tag && needs.ci.result == 'success'
+    # end own
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     environment: release
@@ -178,7 +186,8 @@ jobs:
         if: env.HAS_REGISTRY_TOKEN != 'true'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # In dependency order. cargo waits for each crate to show in the index before the next.
+      # Each crate after the ones it depends on. cargo waits for each one to show in the index
+      # before the next.
       - name: Publish the crates
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
@@ -197,7 +206,8 @@ jobs:
               "https://crates.io/api/v1/crates/$1/$version"
           }
 
-          for crate in sisa-caching-core sisa-caching-memory sisa-caching-redis sisa-caching-hybrid sisa-caching; do
+          crates=$(.github/scripts/published-crates.sh)
+          for crate in $crates; do
             while true; do
               if published "$crate"; then
                 echo "$crate $version is on crates.io already"
@@ -259,7 +269,8 @@ jobs:
         run: |
           version="${TAG#v}"
           mkdir -p "$OUT"
-          for crate in sisa-caching-core sisa-caching-memory sisa-caching-redis sisa-caching-hybrid sisa-caching; do
+          crates=$(.github/scripts/published-crates.sh)
+          for crate in $crates; do
             cargo package -p "$crate" --locked --no-verify
             curl -sSfL -A "sisa-caching-rs release (github.com/$GITHUB_REPOSITORY)" \
               -o "$OUT/$crate-$version.crate" "https://static.crates.io/crates/$crate/$crate-$version.crate"

@@ -23,16 +23,24 @@ not in a public issue.
 
 ## What counts
 
+<!-- own: counts -->
 A cached value, a key, a connection URL or a password reaching a warning, an error message or a
 `Debug` output is a vulnerability: info spans and warnings carry the store and the invalidation
 kind, and only debug spans and events carry keys. The library encrypts nothing: values that sit
 unencrypted in Redis or in a process's memory are the application's choice, not a vulnerability.
+<!-- end own -->
 
 ## Verifying a release
 
-Since 0.4.0-rc.1, each GitHub release carries the crates' `.crate` files as crates.io serves them,
-checked against a packaging of the tagged source, and a Sigstore bundle with their SLSA build
-provenance, made by the release workflow. Check a downloaded crate with the GitHub CLI:
+Each GitHub release carries the crates' `.crate` files as crates.io serves them, checked against
+a packaging of the tagged source, and a Sigstore bundle with their SLSA build provenance, made by
+the release workflow.
+
+<!-- own: older-releases -->
+Releases before 0.4.0-rc.1 carry neither.
+<!-- end own -->
+
+Check a downloaded crate with the GitHub CLI:
 
 ```sh
 gh attestation verify sisa-caching-<version>.crate --repo sisaio/sisa-caching-rs \
