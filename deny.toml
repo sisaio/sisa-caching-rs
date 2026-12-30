@@ -36,6 +36,11 @@ allow = [
   # end own
 ]
 
+# own: exceptions
+# libfuzzer-sys bundles LLVM's libFuzzer sources. Only the unpublished fuzz target in fuzz/ uses it.
+exceptions = [{ crate = "libfuzzer-sys@0.4.13", allow = ["NCSA"] }]
+# end own
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
