@@ -62,7 +62,7 @@ opentelemetry_sdk = { version = "0.33.1" }
 # The example web service, and the telemetry setup it installs: the logs, the SDK and the OTLP
 # exporters. It builds on the same `opentelemetry` minor as above, which CI checks.
 axum = { version = "0.8.9" }
-sisa-telemetry = { version = "0.1.0" }
+sisa-telemetry = { version = "0.2.0" }
 
 # Certificates for the TLS test server, made when a test starts.
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }

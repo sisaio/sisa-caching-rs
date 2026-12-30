@@ -18,8 +18,7 @@ use sisa_telemetry::{
 /// trace as `traceparent`, so a write on one instance and its eviction on the others show up as
 /// one trace.
 ///
-/// `sisa-telemetry` 0.1.0 exports no logs over OTLP and has no TLS, so the logs are on stdout
-/// only and the collector is reached over plain HTTP.
+/// `sisa-telemetry` has no TLS, so the collector is reached over plain HTTP.
 pub fn init_telemetry(service: &'static str) -> Result<TelemetryGuard, TelemetryError> {
     let port = std::env::var("PORT").unwrap_or_else(|_| "3000".into());
 
