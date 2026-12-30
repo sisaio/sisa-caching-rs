@@ -1,0 +1,6 @@
+# Advisories OpenSSF Scorecard finds in Cargo.lock that don't apply here. `cargo deny` checks what is
+# really compiled. Drop an entry once its package is gone from Cargo.lock.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono is unmaintained, with no fixed version. It is only in Cargo.lock, through serde_with: no build compiles it."
