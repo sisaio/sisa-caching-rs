@@ -1,3 +1,4 @@
+# own: packages
 # The library crates, the example applications, and the benchmarks.
 [workspace]
 members = ["crates/*", "examples/*", "benches"]
@@ -11,6 +12,7 @@ rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/sisaio/sisa-caching-rs"
 readme = "README.md"
+# end own
 
 # Lints every package takes, through its `[lints] workspace = true`, for all its targets: library,
 # tests, benches and examples. The same block is in every sisaio crate repository.
@@ -20,9 +22,10 @@ readme = "README.md"
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
 missing_docs = "warn"
-# This repository's own: `cargo fuzz` builds with `--cfg fuzzing`, which turns on the fuzz entry
-# points in fuzz/.
+# own: lints
+# `cargo fuzz` builds with `--cfg fuzzing`, which turns on the fuzz entry points in fuzz/.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+# end own
 
 # A name means one thing in its scope: a new binding may reuse one only for the same value
 # converted, such as `let prefix = prefix.into()`. Names are whole words, so no name is a single
@@ -35,6 +38,7 @@ unwrap_used = "warn"
 dbg_macro = "warn"
 todo = "warn"
 
+# own: dependencies
 [workspace.dependencies]
 # The library crates, at the coordinated version.
 sisa-caching = { path = "crates/sisa-caching", version = "0.4.0" }
@@ -101,3 +105,4 @@ debug = true
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"
+# end own

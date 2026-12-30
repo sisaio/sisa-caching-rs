@@ -2,13 +2,16 @@
 
 [![CI](https://github.com/sisaio/sisa-caching-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sisaio/sisa-caching-rs/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/sisaio/sisa-caching-rs/badge)](https://scorecard.dev/viewer/?uri=github.com/sisaio/sisa-caching-rs)
-[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16200/badge)](https://www.bestpractices.dev/projects/16200)
 [![codecov](https://codecov.io/gh/sisaio/sisa-caching-rs/graph/badge.svg)](https://codecov.io/gh/sisaio/sisa-caching-rs)
 [![crates.io](https://img.shields.io/crates/v/sisa-caching.svg)](https://crates.io/crates/sisa-caching)
 [![docs.rs](https://img.shields.io/docsrs/sisa-caching)](https://docs.rs/sisa-caching)
-[![MSRV](https://img.shields.io/badge/MSRV-1.89-blue)](https://github.com/sisaio/sisa-caching-rs/blob/main/Cargo.toml)
+[![MSRV](https://img.shields.io/crates/msrv/sisa-caching)](https://github.com/sisaio/sisa-caching-rs/blob/main/Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/sisaio/sisa-caching-rs/blob/main/LICENSE)
+<!-- own: badges -->
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16200/badge)](https://www.bestpractices.dev/projects/16200)
+<!-- end own -->
 
+<!-- own: readme -->
 Async caching for Rust with one API over three stores: an in-memory cache, a Redis-family cache,
 and a hybrid of the two that keeps every node's local copy coherent.
 
@@ -124,8 +127,7 @@ metrics go over OTLP/HTTP with protobuf to `OTEL_EXPORTER_OTLP_ENDPOINT` (defaul
 `http://localhost:4318`), and logs to stdout. `OTEL_EXPORTER_OTLP_PROTOCOL` wins over the
 example's choice: `http/protobuf`, or `grpc`, which a collector that only listens for HTTP
 doesn't receive. `RUST_LOG` filters the logs and the traces alike. It still runs without a
-collector. `sisa-telemetry` 0.1.0
-exports no logs over OTLP and has no TLS. To print what it sends:
+collector, and has no TLS to one. To print what it sends:
 
 ```sh
 docker run --network host otel/opentelemetry-collector \
@@ -141,14 +143,16 @@ Each release records its benchmarks on its
 every store, each compared with the previous release on the same machine, and Criterion's full
 report.
 [docs/benchmarks.md](https://github.com/sisaio/sisa-caching-rs/blob/main/docs/benchmarks.md) explains what each one measures and how to run them.
+<!-- end own -->
 
 ## More
 
-- [Docs](https://github.com/sisaio/sisa-caching-rs/blob/main/docs/README.md): the architecture, each crate's spec, the
-  formats other languages share, the flows, compatibility, observability, benchmarks and the
-  decisions.
-- [Roadmap](https://github.com/sisaio/sisa-caching-rs/blob/main/ROADMAP.md) and [changelog](https://github.com/sisaio/sisa-caching-rs/blob/main/CHANGELOG.md).
-- [Contributing](https://github.com/sisaio/sisa-caching-rs/blob/main/CONTRIBUTING.md): building, testing and conventions.
+- [Docs](https://github.com/sisaio/sisa-caching-rs/blob/main/docs/README.md): how the crates fit and what
+  they guarantee, each crate's spec, and the decisions.
+- [Roadmap](https://github.com/sisaio/sisa-caching-rs/blob/main/ROADMAP.md) and
+  [changelog](https://github.com/sisaio/sisa-caching-rs/blob/main/CHANGELOG.md).
+- [Contributing](https://github.com/sisaio/sisa-caching-rs/blob/main/CONTRIBUTING.md): building, testing
+  and conventions.
 - [Security](https://github.com/sisaio/sisa-caching-rs/blob/main/SECURITY.md): reporting a vulnerability.
 
-Rust 1.89 or newer. MIT licensed.
+MIT licensed.
